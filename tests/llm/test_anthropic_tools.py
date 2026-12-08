@@ -1,0 +1,108 @@
+import pytest
+
+from treejcode.llm.base import ErrorEvent, MessageDoneEvent, ToolUseEvent
+from treejcode.session.models import Message, ToolResultBlock, ToolUseBlock
+
+
+def _start(index, **fields):
+    return {
+        "type": "content_block_start",
+        "index": index,
+        "content_block": {"type": "tool_use", "id": f"call-{index}", "name": "ReadFile", **fields},
+    }
+
+
+def _fragment(index, text):
+    return {
+        "type": "content_block_delta",
+        "index": index,
+        "delta": {"type": "input_json_delta", "partial_json": text},
+    }
+
+
+def _stop(index):
+    return {"type": "content_block_stop", "index": index}
+
+
+async def test_anthropic_tool_schemas_and_history(tool_chat, tool_schema):
+    call = ToolUseBlock(id="call-1", name="ReadFile", input={"path": "x"})
+    result = ToolResultBlock(tool_use_id="call-1", content="failed", is_error=True)
+    payload, _ = await tool_chat(
+        "anthropic",
+        [{"type": "message_stop"}],
+        tools=[tool_schema],
+        messages=[Message(role="assistant", content=[call]), Message.tool_results([result])],
+    )
+    assert payload["tools"] == [tool_schema]
+    assert payload["messages"] == [
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "call-1", "name": "ReadFile", "input": {"path": "x"}}
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "call-1",
+                    "content": "failed",
+                    "is_error": True,
+                }
+            ],
+        },
+    ]
+
+
+@pytest.mark.parametrize("tools", [None, []])
+async def test_anthropic_omits_empty_schemas(tool_chat, tools):
+    payload, _ = await tool_chat("anthropic", [{"type": "message_stop"}], tools=tools)
+    assert "tools" not in payload
+
+
+async def test_anthropic_accumulates_fragments_and_preserves_initial_input(tool_chat):
+    _, events = await tool_chat(
+        "anthropic",
+        [
+            _start(1, input={}),
+            _fragment(1, '{"pa'),
+            _start(2),
+            _fragment(1, 'th":"x"}'),
+            _stop(1),
+            _stop(2),
+            _start(3, input={"path": "initial"}),
+            _fragment(3, " "),
+            _stop(3),
+            {"type": "message_delta", "delta": {"stop_reason": "tool_use"}},
+            {"type": "message_stop"},
+        ],
+    )
+    assert events == [
+        ToolUseEvent(id="call-1", name="ReadFile", input={"path": "x"}, block_index=1),
+        ToolUseEvent(id="call-2", name="ReadFile", input={}, block_index=2),
+        ToolUseEvent(id="call-3", name="ReadFile", input={"path": "initial"}, block_index=3),
+        MessageDoneEvent(stop_reason="tool_use"),
+    ]
+
+
+@pytest.mark.parametrize("argument", ["{broken", "[]", "null"])
+async def test_anthropic_rejects_invalid_tool_input(tool_chat, argument):
+    _, events = await tool_chat(
+        "anthropic", [_start(0), _fragment(0, argument), _stop(0), {"type": "message_stop"}]
+    )
+    assert len(events) == 1
+    assert isinstance(events[0], ErrorEvent)
+
+
+async def test_anthropic_message_stop_rejects_an_unfinished_tool_block(tool_chat):
+    _, events = await tool_chat(
+        "anthropic",
+        [
+            _start(0),
+            _fragment(0, '{"path":'),
+            {"type": "message_stop"},
+        ],
+    )
+    assert len(events) == 1
+    assert isinstance(events[0], ErrorEvent)

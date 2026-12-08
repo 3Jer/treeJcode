@@ -1,0 +1,120 @@
+"""Tool registration, parameter validation and middleware dispatch."""
+
+from functools import partial
+from types import MappingProxyType
+from typing import Any
+
+from treejcode.tools.base import Tool, ToolContext, ToolMiddleware, ToolResult
+
+_SCHEMA_TYPES = MappingProxyType(
+    {
+        "string": str,
+        "integer": int,
+        "number": (int, float),
+        "boolean": bool,
+        "array": list,
+        "object": dict,
+    }
+)
+
+
+class ToolRegistry:
+    def __init__(self) -> None:
+        self._tools: dict[str, Tool] = {}
+        self._enabled: set[str] = set()
+        self._middleware: list[ToolMiddleware] = []
+
+    def register(self, tool: Tool, *, enabled: bool = True) -> None:
+        if tool.name in self._tools:
+            raise ValueError(f"Tool '{tool.name}' is already registered.")
+        self._tools[tool.name] = tool
+        if enabled:
+            self._enabled.add(tool.name)
+
+    def get(self, name: str) -> Tool | None:
+        return self._tools.get(name)
+
+    def enable(self, name: str) -> None:
+        if name not in self._tools:
+            raise KeyError(name)
+        self._enabled.add(name)
+
+    def disable(self, name: str) -> None:
+        if name not in self._tools:
+            raise KeyError(name)
+        self._enabled.discard(name)
+
+    def is_enabled(self, name: str) -> bool:
+        return name in self._enabled
+
+    def list_tools(self, *, enabled_only: bool = True) -> list[Tool]:
+        return [
+            tool for name, tool in self._tools.items() if not enabled_only or self.is_enabled(name)
+        ]
+
+    def get_schemas(self) -> list[dict[str, Any]]:
+        return [tool.to_schema() for tool in self.list_tools()]
+
+    def add_middleware(self, middleware: ToolMiddleware) -> None:
+        self._middleware.append(middleware)
+
+    async def execute(self, name: str, params: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        tool = self.get(name)
+        if tool is None:
+            return ToolResult(content=f"Unknown tool: {name}", is_error=True)
+        if not self.is_enabled(name):
+            return ToolResult(content=f"Tool '{name}' is currently disabled.", is_error=True)
+
+        try:
+            error = _parameter_error(params, tool.input_schema)
+            if error is not None:
+                return ToolResult(content=f"Invalid parameters for {name}: {error}", is_error=True)
+
+            middleware = tuple(self._middleware)
+
+            async def invoke(
+                index: int, target: Tool, arguments: dict[str, Any], context: ToolContext
+            ) -> ToolResult:
+                if index == len(middleware):
+                    return await target.execute(arguments, context)
+                return await middleware[index](
+                    target, arguments, context, partial(invoke, index + 1)
+                )
+
+            return await invoke(0, tool, params, ctx)
+        except Exception as exc:
+            return ToolResult(content=f"Tool '{name}' failed: {exc}", is_error=True)
+
+
+def _parameter_error(params: object, schema: dict[str, Any]) -> str | None:
+    if not isinstance(params, dict):
+        return "expected an object."
+    for key in schema.get("required", ()):
+        if key not in params:
+            return f"missing required parameter '{key}'."
+
+    properties = schema.get("properties", {})
+    for key, value in params.items():
+        if key not in properties:
+            if schema.get("additionalProperties") is False:
+                return f"unexpected parameter '{key}'."
+            continue
+        rules = properties[key]
+        kind = rules.get("type")
+        expected = _SCHEMA_TYPES.get(kind)
+        if expected is not None and (
+            not isinstance(value, expected)
+            or (kind in ("integer", "number") and isinstance(value, bool))
+        ):
+            return f"'{key}' must be of type {kind}."
+        if "enum" in rules and not any(
+            value == option and isinstance(value, bool) == isinstance(option, bool)
+            for option in rules["enum"]
+        ):
+            return f"'{key}' must be one of {rules['enum']}."
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            if "minimum" in rules and not value >= rules["minimum"]:
+                return f"'{key}' must be at least {rules['minimum']}."
+            if "maximum" in rules and not value <= rules["maximum"]:
+                return f"'{key}' must be at most {rules['maximum']}."
+    return None

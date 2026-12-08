@@ -66,6 +66,6 @@ src/treejcode/
 
 ## 4. Development Workflow (Antigravity + Codex Superpowers)
 
-1. **Design Distillation**: For each version `vX.0`, distill `原文/chX.md` into `docs/specs/vX.0-<slug>.md` with explicit `In Scope`, `Non-Goals`, contracts, and acceptance criteria.
+1. **Design Distillation**: For each version `vX.0`, distill `文档/chX.md` into `docs/specs/vX.0-<slug>.md` with explicit `In Scope`, `Non-Goals`, contracts, and acceptance criteria.
 2. **Superpowers Execution**: Hand `AGENTS.md` + `docs/specs/vX.0-<slug>.md` to Codex (with Superpowers) to run `writing-plans` → worktree/branch → TDD implementation → spec & code review → verification.
 3. **Checkpoint**: Merge back to `main`, run `uv run pytest`, tag `vX.0`, and proceed to `v(X+1).0`.

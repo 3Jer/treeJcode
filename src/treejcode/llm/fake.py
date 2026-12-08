@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import AsyncGenerator, Iterable, Sequence
 from contextlib import aclosing
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
@@ -18,6 +19,7 @@ type Script = Iterable[StreamEvent] | AsyncGenerator[StreamEvent, None]
 class FakeRequest:
     system_prompt: str | None
     messages: tuple[Message, ...]
+    tools: tuple[dict[str, Any], ...] | None = None
 
 
 class FakeLLMClient:
@@ -45,7 +47,11 @@ class FakeLLMClient:
             yield ErrorEvent(message="The fake client is closed.")
             return
         self.requests.append(
-            FakeRequest(system_prompt, tuple(message.model_copy(deep=True) for message in messages))
+            FakeRequest(
+                system_prompt,
+                tuple(message.model_copy(deep=True) for message in messages),
+                deepcopy(tuple(tools)) if tools is not None else None,
+            )
         )
         if not self._responses:
             yield ErrorEvent(message="No scripted response is available.")
