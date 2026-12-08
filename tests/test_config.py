@@ -1,0 +1,104 @@
+import os
+
+import pytest
+
+pytestmark = pytest.mark.usefixtures("isolated_config")
+
+
+@pytest.mark.parametrize(
+    ("provider", "key_name", "model", "url"),
+    [
+        ("anthropic", "ANTHROPIC_API_KEY", "claude-sonnet-4-6", "https://api.anthropic.com"),
+        ("openai", "OPENAI_API_KEY", "gpt-4o", "https://api.openai.com"),
+    ],
+)
+def test_provider_defaults_and_key_fallback(monkeypatch, provider, key_name, model, url):
+    from treejcode.config import AppConfig
+
+    if provider == "openai":
+        monkeypatch.setenv("TREEJCODE_PROVIDER", provider)
+    monkeypatch.setenv(key_name, "provider-test-key")
+    monkeypatch.setenv("TREEJCODE_API_KEY", "")
+
+    config = AppConfig.from_env().llm
+
+    assert (config.provider, config.model, config.base_url) == (provider, model, url)
+    assert config.api_key == "provider-test-key"
+    assert config.max_tokens == 4096
+    assert config.thinking_enabled is False
+    assert config.thinking_budget == 2048
+    assert config.system_prompt == "You are treeJcode, a helpful AI coding assistant."
+    assert (
+        config.connect_timeout_seconds,
+        config.read_timeout_seconds,
+        config.write_timeout_seconds,
+        config.pool_timeout_seconds,
+    ) == (10.0, 120.0, 30.0, 10.0)
+
+
+def test_dotenv_loads_settings_without_overriding_process_environment(monkeypatch, tmp_path):
+    from treejcode.config import AppConfig
+
+    dotenv = tmp_path / ".env"
+    dotenv.write_text(
+        "TREEJCODE_PROVIDER=openai\n"
+        "TREEJCODE_MODEL=custom-model\n"
+        "TREEJCODE_BASE_URL=https://example.test/v1///\n"
+        "TREEJCODE_API_KEY=file-test-key\n"
+        "TREEJCODE_MAX_TOKENS=5000\n"
+        "TREEJCODE_THINKING_ENABLED=true\n"
+        "TREEJCODE_THINKING_BUDGET=6000\n"
+        "TREEJCODE_SYSTEM_PROMPT=Custom prompt\n"
+        "TREEJCODE_CONNECT_TIMEOUT=1.5\n"
+        "TREEJCODE_READ_TIMEOUT=75\n"
+        "OPENAI_API_KEY=fallback-test-key\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TREEJCODE_API_KEY", "process-test-key")
+
+    config = AppConfig.from_env().llm
+
+    assert (config.provider, config.model, config.base_url) == (
+        "openai",
+        "custom-model",
+        "https://example.test/v1",
+    )
+    assert config.api_key == "process-test-key"
+    assert (config.max_tokens, config.thinking_enabled, config.thinking_budget) == (
+        5000,
+        True,
+        6000,
+    )
+    assert config.system_prompt == "Custom prompt"
+    assert (config.connect_timeout_seconds, config.read_timeout_seconds) == (1.5, 75.0)
+    assert "TREEJCODE_MODEL" not in os.environ
+    dotenv.write_text("TREEJCODE_MODEL=next-model\n", encoding="utf-8")
+    assert AppConfig.from_env().llm.model == "next-model"
+
+
+@pytest.mark.parametrize("budget", [4096, 4097])
+def test_anthropic_thinking_requires_budget_below_max_tokens(budget):
+    from treejcode.config import LLMConfig
+
+    with pytest.raises(ValueError, match="max_tokens must be greater than thinking_budget"):
+        LLMConfig(thinking_enabled=True, thinking_budget=budget)
+
+
+def test_anthropic_thinking_budget_is_only_validated_when_enabled():
+    from treejcode.config import LLMConfig
+
+    assert LLMConfig(max_tokens=100).max_tokens == 100
+
+
+def test_dotenv_interpolation_prefers_the_process_environment(monkeypatch, tmp_path):
+    from treejcode.config import AppConfig
+
+    (tmp_path / ".env").write_text(
+        "TREEJCODE_PROVIDER=openai\n"
+        "OPENAI_API_KEY=file-test-key\n"
+        "TREEJCODE_API_KEY=${OPENAI_API_KEY}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("OPENAI_API_KEY", "process-test-key")
+
+    assert AppConfig.from_env().llm.api_key == "process-test-key"
