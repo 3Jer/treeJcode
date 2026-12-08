@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator, Sequence
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -15,6 +16,7 @@ from treejcode.llm.base import (
     TextDeltaEvent,
     ThinkingDeltaEvent,
     ThinkingSignatureEvent,
+    ToolUseEvent,
     UsageEvent,
 )
 from treejcode.llm.sse import iter_sse_events
@@ -41,6 +43,8 @@ class AnthropicClient(HTTPStreamingClient):
         }
         if system_prompt:
             payload["system"] = system_prompt
+        if tools:
+            payload["tools"] = list(tools)
         if self._config.thinking_enabled:
             payload["thinking"] = {
                 "type": "enabled",
@@ -54,8 +58,17 @@ class AnthropicClient(HTTPStreamingClient):
         return self._stream_request("/messages", headers, payload, _stream_events)
 
 
+@dataclass
+class _PendingTool:
+    id: str
+    name: str
+    initial_input: dict[str, Any]
+    parts: list[str] = field(default_factory=list)
+
+
 async def _stream_events(response: httpx.Response) -> AsyncGenerator[StreamEvent, None]:
     active_blocks: dict[int, str] = {}
+    pending_tools: dict[int, _PendingTool] = {}
     usage = TokenUsage()
     stop_reason: str | None = None
 
@@ -84,6 +97,10 @@ async def _stream_events(response: httpx.Response) -> AsyncGenerator[StreamEvent
                         )
                 elif block["type"] == "text" and block.get("text"):
                     yield TextDeltaEvent(delta=block["text"], block_index=index)
+                elif block["type"] == "tool_use":
+                    pending_tools[index] = _PendingTool(
+                        block["id"], block["name"], block.get("input", {})
+                    )
             case "content_block_delta":
                 index = chunk["index"]
                 delta = chunk["delta"]
@@ -97,8 +114,16 @@ async def _stream_events(response: httpx.Response) -> AsyncGenerator[StreamEvent
                         )
                     case "text_delta" if expected in (None, "text"):
                         yield TextDeltaEvent(delta=delta["text"], block_index=index)
+                    case "input_json_delta" if index in pending_tools:
+                        pending_tools[index].parts.append(delta["partial_json"])
             case "content_block_stop":
-                active_blocks.pop(chunk["index"], None)
+                index = chunk["index"]
+                active_blocks.pop(index, None)
+                tool = pending_tools.pop(index, None)
+                if tool is not None:
+                    raw = "".join(tool.parts)
+                    params = _decode_object(raw) if raw.strip() else tool.initial_input
+                    yield ToolUseEvent(id=tool.id, name=tool.name, input=params, block_index=index)
             case "message_delta":
                 stop_reason = chunk["delta"].get("stop_reason") or stop_reason
                 counts = chunk.get("usage") or {}
@@ -109,7 +134,12 @@ async def _stream_events(response: httpx.Response) -> AsyncGenerator[StreamEvent
                     )
                     yield UsageEvent(usage=usage)
             case "message_stop":
-                yield MessageDoneEvent(stop_reason=stop_reason)
+                if pending_tools:
+                    yield ErrorEvent(
+                        message="Anthropic ended the stream before a tool block closed."
+                    )
+                else:
+                    yield MessageDoneEvent(stop_reason=stop_reason)
                 return
             case "error":
                 yield ErrorEvent(message=_error_message(chunk, "Anthropic stream error."))

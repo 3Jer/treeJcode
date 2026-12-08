@@ -1,6 +1,7 @@
 """Provider-independent messages and token usage."""
 
-from typing import Annotated, Literal, Self
+from collections.abc import Sequence
+from typing import Annotated, Any, Literal, Self
 
 from pydantic import BaseModel, Field
 
@@ -16,7 +17,23 @@ class ThinkingBlock(BaseModel):
     signature: str | None = None
 
 
-type ContentBlock = Annotated[TextBlock | ThinkingBlock, Field(discriminator="type")]
+class ToolUseBlock(BaseModel):
+    type: Literal["tool_use"] = "tool_use"
+    id: str
+    name: str
+    input: dict[str, Any] = Field(default_factory=dict)
+
+
+class ToolResultBlock(BaseModel):
+    type: Literal["tool_result"] = "tool_result"
+    tool_use_id: str
+    content: str
+    is_error: bool = False
+
+
+type ContentBlock = Annotated[
+    TextBlock | ThinkingBlock | ToolUseBlock | ToolResultBlock, Field(discriminator="type")
+]
 
 
 class Message(BaseModel):
@@ -30,6 +47,15 @@ class Message(BaseModel):
     @classmethod
     def assistant_text(cls, text: str) -> Self:
         return cls(role="assistant", content=[TextBlock(text=text)])
+
+    @classmethod
+    def tool_results(cls, results: Sequence[ToolResultBlock]) -> Self:
+        if not results:
+            raise ValueError("At least one tool result is required.")
+        return cls(role="user", content=list(results))
+
+    def tool_uses(self) -> list[ToolUseBlock]:
+        return [block for block in self.content if isinstance(block, ToolUseBlock)]
 
     def text_content(self) -> str:
         return "".join(block.text for block in self.content if isinstance(block, TextBlock))

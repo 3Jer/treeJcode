@@ -2,15 +2,27 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from copy import deepcopy
+
 from treejcode.llm.base import (
     MessageDoneEvent,
     StreamEvent,
     TextDeltaEvent,
     ThinkingDeltaEvent,
     ThinkingSignatureEvent,
+    ToolUseEvent,
     UsageEvent,
 )
-from treejcode.session.models import ContentBlock, Message, TextBlock, ThinkingBlock, TokenUsage
+from treejcode.session.models import (
+    ContentBlock,
+    Message,
+    TextBlock,
+    ThinkingBlock,
+    TokenUsage,
+    ToolResultBlock,
+    ToolUseBlock,
+)
 
 
 class ConversationManager:
@@ -34,8 +46,28 @@ class ConversationManager:
     def begin_user_turn(self, text: str) -> Message:
         if self._has_pending_user:
             raise ValueError("A user turn is already pending.")
+        if self._messages and self._messages[-1].tool_uses():
+            raise ValueError("Submit tool results before starting a new user turn.")
         message = Message.user_text(text)
         self._messages.append(message)
+        return message.model_copy(deep=True)
+
+    def add_tool_results(self, results: Sequence[ToolResultBlock]) -> Message:
+        message = Message.tool_results(results)
+        previous = self._messages[-1] if self._messages else None
+        if previous is None or previous.role != "assistant" or not previous.tool_uses():
+            raise ValueError("Tool results require a preceding assistant turn with tool calls.")
+
+        expected = [call.id for call in previous.tool_uses()]
+        actual = [result.tool_use_id for result in results]
+        if (
+            len(set(expected)) != len(expected)
+            or len(set(actual)) != len(actual)
+            or set(expected) != set(actual)
+        ):
+            raise ValueError("Tool results must match each preceding tool call ID exactly once.")
+
+        self._messages.append(message.model_copy(deep=True))
         return message.model_copy(deep=True)
 
     def commit_assistant_turn(
@@ -62,7 +94,9 @@ class ConversationManager:
         if not self._has_pending_user:
             return
         if partial_blocks and any(
-            block.text if isinstance(block, TextBlock) else block.thinking
+            isinstance(block, ToolUseBlock)
+            or (isinstance(block, TextBlock) and block.text)
+            or (isinstance(block, ThinkingBlock) and block.thinking)
             for block in partial_blocks
         ):
             self.commit_assistant_turn(partial_blocks, usage)
@@ -87,7 +121,7 @@ class StreamTurnAccumulator:
 
     @property
     def blocks(self) -> list[ContentBlock]:
-        return [self._blocks[index].model_copy() for index in sorted(self._blocks)]
+        return [self._blocks[index].model_copy(deep=True) for index in sorted(self._blocks)]
 
     @property
     def usage(self) -> TokenUsage:
@@ -108,6 +142,10 @@ class StreamTurnAccumulator:
             case ThinkingSignatureEvent(signature=signature, block_index=index):
                 thinking = self._thinking_at(index)
                 thinking.signature = (thinking.signature or "") + signature
+            case ToolUseEvent(id=call_id, name=name, input=params, block_index=index):
+                if index in self._blocks:
+                    raise ValueError(f"Stream block {index} is already populated.")
+                self._blocks[index] = ToolUseBlock(id=call_id, name=name, input=deepcopy(params))
             case UsageEvent(usage=usage):
                 self._usage = usage.model_copy()
             case MessageDoneEvent(stop_reason=stop_reason):

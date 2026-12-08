@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator, Sequence
 from typing import Any, Literal, Protocol
 
 import httpx
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from treejcode.config import LLMConfig
 from treejcode.session.models import Message, TokenUsage
@@ -35,6 +35,14 @@ class UsageEvent(BaseModel):
     usage: TokenUsage
 
 
+class ToolUseEvent(BaseModel):
+    type: Literal["tool_use"] = "tool_use"
+    id: str
+    name: str
+    input: dict[str, Any] = Field(default_factory=dict)
+    block_index: int = 0
+
+
 class MessageDoneEvent(BaseModel):
     type: Literal["done"] = "done"
     stop_reason: str | None = None
@@ -50,6 +58,7 @@ type StreamEvent = (
     ThinkingDeltaEvent
     | ThinkingSignatureEvent
     | TextDeltaEvent
+    | ToolUseEvent
     | UsageEvent
     | MessageDoneEvent
     | ErrorEvent
