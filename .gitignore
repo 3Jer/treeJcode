@@ -1,0 +1,25 @@
+# Python 虚拟环境与缓存
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+
+# 环境变量与密钥
+.env
+.env.*
+!.env.example
+
+# 系统与编辑器文件
+.DS_Store
+.DS_store
+.vscode/
+.idea/
+
+# Git Worktree & 本地运行时状态
+.worktrees/
+.treejcode/
