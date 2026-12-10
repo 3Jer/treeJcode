@@ -20,7 +20,7 @@ from treejcode.llm.base import (
     UsageEvent,
 )
 from treejcode.llm.sse import iter_sse_events
-from treejcode.session.models import Message, TokenUsage
+from treejcode.session.models import Message, ThinkingBlock, TokenUsage
 
 
 class AnthropicClient(HTTPStreamingClient):
@@ -39,7 +39,7 @@ class AnthropicClient(HTTPStreamingClient):
             "model": self.model_name,
             "max_tokens": self._config.max_tokens,
             "stream": True,
-            "messages": [message.model_dump(exclude_none=True) for message in messages],
+            "messages": [_serialize_message(message) for message in messages],
         }
         if system_prompt:
             payload["system"] = system_prompt
@@ -56,6 +56,17 @@ class AnthropicClient(HTTPStreamingClient):
             "anthropic-version": "2023-06-01",
         }
         return self._stream_request("/messages", headers, payload, _stream_events)
+
+
+def _serialize_message(message: Message) -> dict[str, Any]:
+    content = [
+        block.model_dump(exclude_none=True)
+        for block in message.content
+        if not (isinstance(block, ThinkingBlock) and block.is_partial)
+    ]
+    if not content and message.content:
+        content = [{"type": "text", "text": "[Response interrupted]"}]
+    return {"role": message.role, "content": content}
 
 
 @dataclass

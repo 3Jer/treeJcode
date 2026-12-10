@@ -1,0 +1,589 @@
+import asyncio
+from contextlib import aclosing
+from contextvars import ContextVar
+
+import pytest
+
+from treejcode.config import AgentConfig
+from treejcode.llm.base import (
+    ErrorEvent,
+    MessageDoneEvent,
+    TextDeltaEvent,
+    ThinkingDeltaEvent,
+    ThinkingSignatureEvent,
+    ToolUseEvent,
+    UsageEvent,
+)
+from treejcode.llm.fake import FakeLLMClient
+from treejcode.session.manager import ConversationManager
+from treejcode.session.models import Message, TokenUsage, ToolResultBlock
+from treejcode.tools import BaseTool, ToolContext, ToolRegistry, ToolResult, setup_default_tools
+
+_DONE = MessageDoneEvent()
+_FOLLOWUP = [TextDeltaEvent(delta="Follow-up answer"), _DONE]
+
+
+def _make_agent(tmp_path, responses, *, registry=None, config=None):
+    from treejcode.core import AgentLoop
+
+    client = FakeLLMClient(responses)
+    agent = AgentLoop(
+        client,
+        ConversationManager(),
+        registry or ToolRegistry(),
+        ToolContext(cwd=tmp_path),
+        config=config,
+        os_name="OfflineOS",
+    )
+    return agent, client
+
+
+def _tool_turn(*calls):
+    return [*calls, MessageDoneEvent(stop_reason="tool_use")]
+
+
+def _call(call_id, name="Probe", index=0, **params):
+    return ToolUseEvent(id=call_id, name=name, input=params, block_index=index)
+
+
+def _register(registry, execute, *, name="Probe", category="read", concurrent=None):
+    registry.register(BaseTool(name, "", {}, category, execute, is_concurrency_safe=concurrent))
+
+
+async def _run(agent, user_message="Question", **kwargs):
+    return [event async for event in agent.run(user_message, **kwargs)]
+
+
+def _result_blocks(message):
+    return [block for block in message.content if isinstance(block, ToolResultBlock)]
+
+
+async def _assert_resumable(agent):
+    before = agent.conversation.messages
+    for index, message in enumerate(before):
+        calls = message.tool_uses()
+        if calls:
+            assert [result.tool_use_id for result in _result_blocks(before[index + 1])] == [
+                call.id for call in calls
+            ]
+        if results := _result_blocks(message):
+            assert [result.tool_use_id for result in results] == [
+                call.id for call in before[index - 1].tool_uses()
+            ]
+    assert not agent.is_running
+    final = (await _run(agent, "follow up"))[-1]
+    assert final.finish_reason == "completed"
+    assert final.final_text == "Follow-up answer"
+    assert agent.conversation.messages[:-2] == before
+
+
+async def test_streams_thinking_text_and_usage_before_committing_turn(tmp_path):
+    async def reply():
+        yield ThinkingDeltaEvent(delta="Considering")
+        yield ThinkingSignatureEvent(signature="signed")
+        yield TextDeltaEvent(delta="Answer", block_index=1)
+        yield UsageEvent(usage=TokenUsage(input_tokens=5, output_tokens=3))
+        yield _DONE
+
+    agent, client = _make_agent(
+        tmp_path,
+        [reply(), [UsageEvent(usage=TokenUsage(input_tokens=2, output_tokens=1)), *_FOLLOWUP]],
+    )
+    async with aclosing(agent.run("Question")) as stream:
+        thinking = await anext(stream)
+        assert (thinking.type, thinking.delta, thinking.iteration) == (
+            "thinking_delta",
+            "Considering",
+            1,
+        )
+        text = await anext(stream)
+        assert (text.type, text.delta, text.iteration) == ("text_delta", "Answer", 1)
+        usage = await anext(stream)
+        assert usage.total_usage.total_tokens == 8
+        assert usage.turn_usage.total_tokens == 8
+        assert agent.conversation.messages == (Message.user_text("Question"),)
+        remaining = [event async for event in stream]
+
+    turn, final = remaining
+    assert (turn.type, turn.has_tool_use, turn.text) == ("turn_complete", False, "Answer")
+    assert (final.finish_reason, final.iterations, final.final_text) == ("completed", 1, "Answer")
+    assert final.total_usage.total_tokens == 8
+    assert agent.conversation.messages[1].content[0].signature == "signed"
+    assert client.requests[0].tools is None
+    assert str(tmp_path) in client.requests[0].system_prompt
+    assert "OfflineOS" in client.requests[0].system_prompt
+    next_events = await _run(agent, "Follow up")
+    assert (next_events[0].turn_usage.total_tokens, next_events[0].total_usage.total_tokens) == (
+        3,
+        11,
+    )
+    await agent.aclose()
+    assert client.closed
+
+
+async def test_four_turn_react_flow_updates_history_and_enabled_schemas(tmp_path):
+    (tmp_path / "a.txt").write_text("old")
+    (tmp_path / "b.txt").write_text("second")
+    registry = setup_default_tools(ToolRegistry(), allow_bash=False)
+    agent, client = _make_agent(
+        tmp_path,
+        [
+            _tool_turn(_call("glob", "Glob", pattern="*.txt")),
+            _tool_turn(
+                _call("a", "ReadFile", path="a.txt"), _call("b", "ReadFile", 1, path="b.txt")
+            ),
+            _tool_turn(_call("edit", "EditFile", path="a.txt", old_string="old", new_string="new")),
+            [TextDeltaEvent(delta="Edited"), _DONE],
+        ],
+        registry=registry,
+    )
+
+    events = await _run(agent)
+
+    assert events[-1].finish_reason == "completed"
+    assert events[-1].iterations == 4
+    assert events[-1].final_text == "Edited"
+    assert [len(request.messages) for request in client.requests] == [1, 3, 5, 7]
+    assert all(
+        [schema["name"] for schema in request.tools]
+        == ["ReadFile", "WriteFile", "EditFile", "Glob", "Grep"]
+        for request in client.requests
+    )
+    assert [block.tool_use_id for block in _result_blocks(client.requests[2].messages[-1])] == [
+        "a",
+        "b",
+    ]
+    assert "second" in _result_blocks(client.requests[2].messages[-1])[1].content
+    assert (tmp_path / "a.txt").read_text() == "new"
+
+
+async def test_fast_tool_result_streams_first_but_history_uses_model_order(tmp_path):
+    release = asyncio.Event()
+
+    async def execute(params, ctx):
+        if params["value"] == "slow":
+            await release.wait()
+        return ToolResult(content=params["value"])
+
+    registry = ToolRegistry()
+    _register(registry, execute)
+    agent, client = _make_agent(
+        tmp_path,
+        [
+            _tool_turn(_call("a", value="slow"), _call("b", index=1, value="fast")),
+            _FOLLOWUP,
+        ],
+        registry=registry,
+    )
+
+    async with aclosing(agent.run("Question")) as stream:
+        async for event in stream:
+            if event.type == "tool_result":
+                assert event.tool_use_id == "b"
+                release.set()
+                break
+        assert (await asyncio.wait_for(anext(stream), 2)).tool_use_id == "a"
+        assert [event async for event in stream][-1].finish_reason == "completed"
+
+    assert [block.tool_use_id for block in _result_blocks(client.requests[1].messages[-1])] == [
+        "a",
+        "b",
+    ]
+
+
+@pytest.mark.parametrize("reason", ["max_tokens", "length"])
+async def test_token_limit_finishes_with_partial_response(tmp_path, reason):
+    agent, _ = _make_agent(
+        tmp_path,
+        [[TextDeltaEvent(delta="partial"), MessageDoneEvent(stop_reason=reason)], _FOLLOWUP],
+    )
+    final = (await _run(agent))[-1]
+    assert (final.finish_reason, final.final_text) == ("max_tokens", "partial")
+    assert agent.conversation.messages[-1] == Message.assistant_text("partial")
+    await _assert_resumable(agent)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+async def test_iteration_limit_does_not_execute_last_tool_call(tmp_path, partial):
+    ran = []
+
+    async def execute(params, ctx):
+        ran.append(params["turn"])
+        return ToolResult(content="ok")
+
+    registry = ToolRegistry()
+    _register(registry, execute)
+    limiting_turn = _tool_turn(_call("limit", turn=2))
+    if partial:
+        limiting_turn.insert(0, TextDeltaEvent(delta="Partial", block_index=1))
+    limiting_turn.insert(-1, UsageEvent(usage=TokenUsage(input_tokens=3, output_tokens=1)))
+    agent, _ = _make_agent(
+        tmp_path,
+        [
+            _tool_turn(_call("first", turn=1)),
+            limiting_turn,
+            _FOLLOWUP,
+        ],
+        registry=registry,
+        config=AgentConfig(max_iterations=2),
+    )
+
+    events = await _run(agent)
+
+    assert ran == [1]
+    assert events[-2].has_tool_use is True
+    assert (events[-1].finish_reason, events[-1].iterations) == ("max_iterations", 2)
+    assert events[-1].final_text == ("Partial" if partial else "[Max iterations reached]")
+    assert events[-1].total_usage.total_tokens == 4
+    assert not agent.conversation.messages[-1].tool_uses()
+    await _assert_resumable(agent)
+
+
+async def test_pre_cancel_leaves_conversation_and_client_untouched(tmp_path):
+    agent, client = _make_agent(tmp_path, [_FOLLOWUP])
+    cancel = asyncio.Event()
+    cancel.set()
+
+    (final,) = await _run(agent, cancel_event=cancel)
+
+    assert (final.finish_reason, final.iterations, final.final_text) == ("cancelled", 0, "")
+    assert agent.conversation.messages == ()
+    assert client.requests == []
+    await _assert_resumable(agent)
+
+
+@pytest.mark.parametrize("turn", [1, 2])
+@pytest.mark.parametrize("stop", ["cancel_event", "task_cancel", "generator_close"])
+async def test_stream_interrupt_closes_stream_and_keeps_valid_history(tmp_path, turn, stop):
+    waiting = asyncio.Event()
+    closed = asyncio.Event()
+    cancel = asyncio.Event()
+
+    async def interrupted():
+        try:
+            yield _call("uncommitted")
+            yield UsageEvent(usage=TokenUsage(input_tokens=4))
+            waiting.set()
+            await asyncio.Future()
+        finally:
+            closed.set()
+
+    responses = [interrupted(), _FOLLOWUP]
+    if turn == 2:
+        responses.insert(0, _tool_turn(_call("first")))
+    agent, _ = _make_agent(tmp_path, responses)
+    if stop == "generator_close":
+        async with aclosing(agent.run("Question", cancel_event=cancel)) as stream:
+            async for event in stream:
+                if event.type == "usage":
+                    break
+    else:
+        task = asyncio.create_task(_run(agent, cancel_event=cancel))
+        await asyncio.wait_for(waiting.wait(), 2)
+        if stop == "task_cancel":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            cancel.set()
+            final = (await asyncio.wait_for(task, 2))[-1]
+            assert (final.finish_reason, final.iterations) == ("cancelled", turn)
+    assert closed.is_set()
+    if turn == 2:
+        messages = agent.conversation.messages
+        assert len(messages) == 4
+        assert _result_blocks(messages[2])[0].tool_use_id == "first"
+        assert messages[-1] == Message.assistant_text("[Cancelled]")
+        assert agent.conversation.total_usage.input_tokens == 4
+    else:
+        assert agent.conversation.messages == ()
+    await _assert_resumable(agent)
+
+
+@pytest.mark.parametrize("turn", [1, 2])
+@pytest.mark.parametrize("failure", ["event", "eof", "exception"])
+async def test_llm_failure_self_heals_and_reports_error(tmp_path, turn, failure):
+    closed = asyncio.Event()
+
+    async def failed():
+        try:
+            yield _call("uncommitted")
+            if failure == "event":
+                yield ErrorEvent(message="Unavailable", status_code=503)
+            if failure == "exception":
+                raise RuntimeError("Connection gone")
+        finally:
+            closed.set()
+
+    responses = [failed(), _FOLLOWUP]
+    if turn == 2:
+        responses.insert(0, _tool_turn(_call("first")))
+    agent, _ = _make_agent(tmp_path, responses)
+
+    events = await _run(agent)
+
+    error, final = events[-2:]
+    assert error.type == "error"
+    assert error.message
+    assert error.status_code == (503 if failure == "event" else None)
+    assert (final.finish_reason, final.iterations) == ("error", turn)
+    assert closed.is_set()
+    if turn == 2:
+        assert _result_blocks(agent.conversation.messages[2])[0].tool_use_id == "first"
+        assert agent.conversation.messages[-1] == Message.assistant_text("[Error]")
+    else:
+        assert agent.conversation.messages == ()
+    await _assert_resumable(agent)
+
+
+@pytest.mark.parametrize("stop", ["cancel_event", "task_cancel"])
+async def test_tool_interrupt_preserves_finished_results_and_fills_unfinished(tmp_path, stop):
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+    cancel = asyncio.Event()
+    ran = []
+
+    async def execute(params, ctx):
+        ran.append(params["value"])
+        if params["value"] == "finished":
+            return ToolResult(content="success")
+        try:
+            started.set()
+            await asyncio.Future()
+        finally:
+            stopped.set()
+
+    registry = ToolRegistry()
+    _register(registry, execute, category="command")
+    agent, _ = _make_agent(
+        tmp_path,
+        [
+            _tool_turn(
+                _call("a", value="finished"),
+                _call("b", index=1, value="running"),
+                _call("c", index=2, value="unstarted"),
+            ),
+            _FOLLOWUP,
+        ],
+        registry=registry,
+    )
+
+    task = asyncio.create_task(_run(agent, cancel_event=cancel))
+    await asyncio.wait_for(started.wait(), 2)
+    if stop == "task_cancel":
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        cancel.set()
+        events = await asyncio.wait_for(task, 2)
+        assert events[-1].finish_reason == "cancelled"
+    assert stopped.is_set()
+    assert ran == ["finished", "running"]
+    assert [
+        (block.tool_use_id, block.content, block.is_error)
+        for block in _result_blocks(agent.conversation.messages[2])
+    ] == [
+        ("a", "success", False),
+        ("b", "Tool execution cancelled by user.", True),
+        ("c", "Tool execution cancelled by user.", True),
+    ]
+    assert agent.conversation.messages[-1] == Message.assistant_text("[Cancelled]")
+    await _assert_resumable(agent)
+
+
+async def test_close_while_result_pending_keeps_completed_peer_and_cancels_slow_tool(tmp_path):
+    slow_started = asyncio.Event()
+    slow_closed = asyncio.Event()
+    peer_completed = asyncio.Event()
+
+    async def execute(params, ctx):
+        if params["value"] == "slow":
+            try:
+                slow_started.set()
+                await asyncio.Future()
+            finally:
+                slow_closed.set()
+        await slow_started.wait()
+        if params["value"] == "peer":
+            peer_completed.set()
+        return ToolResult(content=params["value"])
+
+    registry = ToolRegistry()
+    _register(registry, execute)
+    agent, _ = _make_agent(
+        tmp_path,
+        [
+            _tool_turn(
+                _call("slow", value="slow"),
+                _call("fast", index=1, value="fast"),
+                _call("peer", index=2, value="peer"),
+            ),
+            _FOLLOWUP,
+        ],
+        registry=registry,
+    )
+    async with aclosing(agent.run("Question")) as stream:
+        async for event in stream:
+            if event.type == "tool_result":
+                assert event.tool_use_id == "fast"
+                await asyncio.wait_for(peer_completed.wait(), 2)
+                break
+    assert slow_closed.is_set()
+    assert [
+        (block.tool_use_id, block.is_error)
+        for block in _result_blocks(agent.conversation.messages[2])
+    ] == [("slow", True), ("fast", False), ("peer", False)]
+    await _assert_resumable(agent)
+
+
+async def test_duplicate_tool_ids_are_rejected_before_committing(tmp_path):
+    agent, _ = _make_agent(
+        tmp_path,
+        [
+            _tool_turn(_call("duplicate"), _call("duplicate", index=1)),
+            _FOLLOWUP,
+        ],
+    )
+
+    events = await _run(agent)
+
+    assert events[-1].finish_reason == "error"
+    assert "duplicate" in events[-2].message.lower()
+    assert agent.conversation.messages == ()
+    await _assert_resumable(agent)
+
+
+async def test_plan_mode_is_local_and_run_rejects_reentrancy_or_mode_change(tmp_path):
+    registry = setup_default_tools(ToolRegistry())
+    registry.disable("ReadFile")
+    config = AgentConfig(mode="plan", plan_file="design.md")
+    agent, client = _make_agent(
+        tmp_path,
+        [
+            _tool_turn(
+                _call("write", "WriteFile", path="other.md", content="blocked"),
+                _call("plan", "WriteFile", 1, path="design.md", content="allowed"),
+                _call("disabled", "ReadFile", 2, path="design.md"),
+                _call("unknown", "Missing", 3),
+            ),
+            _FOLLOWUP,
+        ],
+        registry=registry,
+        config=config,
+    )
+    config.plan_file = "other.md"
+    agent.config.plan_file = "other.md"
+
+    async with aclosing(agent.run("Question")) as stream:
+        assert (await anext(stream)).type == "turn_complete"
+        with pytest.raises(RuntimeError, match="already running"):
+            await _run(agent)
+        with pytest.raises(RuntimeError):
+            agent.set_mode("default")
+        with pytest.raises(RuntimeError):
+            agent.toggle_mode()
+        assert [event async for event in stream][-1].finish_reason == "completed"
+
+    assert "Plan Mode" in client.requests[0].system_prompt
+    assert (tmp_path / "design.md").read_text() == "allowed"
+    assert not (tmp_path / "other.md").exists()
+    results = _result_blocks(client.requests[1].messages[-1])
+    assert [result.is_error for result in results] == [True, False, True, True]
+    assert "disabled" in results[2].content
+    assert "Unknown tool" in results[3].content
+    assert registry._middleware == []
+    result = await registry.execute(
+        "WriteFile", {"path": "other.md", "content": "registry default"}, ToolContext(cwd=tmp_path)
+    )
+    assert not result.is_error
+    assert agent.toggle_mode() == "default"
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+async def test_llm_stream_reads_and_closes_in_one_context(tmp_path, interrupt):
+    context = ContextVar("stream_context", default="")
+    waiting = asyncio.Event()
+    closed = asyncio.Event()
+    cancel = asyncio.Event()
+
+    async def reply():
+        token = context.set("open")
+        try:
+            yield TextDeltaEvent(delta="Answer")
+            waiting.set()
+            assert context.get() == "open"
+            if interrupt:
+                await asyncio.Future()
+            yield _DONE
+        finally:
+            context.reset(token)
+            closed.set()
+
+    agent, _ = _make_agent(tmp_path, [reply(), _FOLLOWUP])
+    task = asyncio.create_task(_run(agent, cancel_event=cancel))
+    if interrupt:
+        await asyncio.wait_for(waiting.wait(), 2)
+        cancel.set()
+    events = await asyncio.wait_for(task, 2)
+    assert events[-1].finish_reason == ("cancelled" if interrupt else "completed")
+    assert closed.is_set()
+    assert context.get() == ""
+    await _assert_resumable(agent)
+
+
+async def test_external_cancel_lets_already_cancelled_tool_finish_cleanup(tmp_path):
+    started = asyncio.Event()
+    cleaning = asyncio.Event()
+    release = asyncio.Event()
+    cleaned = asyncio.Event()
+    cancel = asyncio.Event()
+
+    async def execute(params, ctx):
+        try:
+            started.set()
+            await asyncio.Future()
+        finally:
+            cleaning.set()
+            await release.wait()
+            cleaned.set()
+
+    registry = ToolRegistry()
+    _register(registry, execute, category="command")
+    agent, _ = _make_agent(tmp_path, [_tool_turn(_call("tool")), _FOLLOWUP], registry=registry)
+    task = asyncio.create_task(_run(agent, cancel_event=cancel))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        cancel.set()
+        await asyncio.wait_for(cleaning.wait(), 2)
+        task.cancel()
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert task.cancelled()
+    assert cleaned.is_set()
+    await _assert_resumable(agent)
+
+
+async def test_tool_start_event_does_not_share_nested_arguments_with_execution(tmp_path):
+    async def execute(params, ctx):
+        return ToolResult(content=params["nested"]["value"])
+
+    registry = ToolRegistry()
+    _register(registry, execute)
+    agent, client = _make_agent(
+        tmp_path,
+        [_tool_turn(_call("tool", nested={"value": "model"})), _FOLLOWUP],
+        registry=registry,
+    )
+    async with aclosing(agent.run("Question")) as stream:
+        assert (await anext(stream)).type == "turn_complete"
+        start = await anext(stream)
+        assert start.type == "tool_use_start"
+        start.input["nested"]["value"] = "changed by consumer"
+
+        assert (await anext(stream)).content == "model"
+        assert [event async for event in stream][-1].finish_reason == "completed"
+
+    assert client.requests[1].messages[-2].tool_uses()[0].input == {"nested": {"value": "model"}}

@@ -1,3 +1,4 @@
+import asyncio
 import os
 import subprocess
 import sys
@@ -5,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from treejcode.llm.base import MessageDoneEvent, ToolUseEvent
 from treejcode.llm.fake import FakeLLMClient
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -33,13 +35,23 @@ def test_root_entrypoint_reports_missing_key_without_traceback(tmp_path):
     assert "Traceback" not in result.stderr
 
 
-def test_main_wires_configured_client_and_system_prompt(monkeypatch):
+def test_main_wires_agent_config_and_default_tools(monkeypatch, tmp_path):
     from treejcode import cli
 
     monkeypatch.setenv("TREEJCODE_PROVIDER", "openai")
     monkeypatch.setenv("TREEJCODE_API_KEY", "synthetic-test-key")
     monkeypatch.setenv("TREEJCODE_SYSTEM_PROMPT", "Custom system prompt")
-    client = FakeLLMClient()
+    monkeypatch.setenv("TREEJCODE_MAX_ITERATIONS", "12")
+    (tmp_path / "test.txt").write_text("CLI working directory")
+    client = FakeLLMClient(
+        [
+            [
+                ToolUseEvent(id="read", name="ReadFile", input={"path": "test.txt"}),
+                MessageDoneEvent(),
+            ],
+            [MessageDoneEvent()],
+        ]
+    )
     launched = []
 
     def create_client(config):
@@ -49,9 +61,28 @@ def test_main_wires_configured_client_and_system_prompt(monkeypatch):
 
     def run(app):
         launched.append(app)
-        assert app.client is client
-        assert app.conversation.messages == ()
-        assert app.system_prompt == "Custom system prompt"
+        assert app.agent.conversation.messages == ()
+        assert app.agent.config.max_iterations == 12
+
+        async def complete():
+            return [event async for event in app.agent.run("Read the test file")]
+
+        events = asyncio.run(complete())
+        assert events[-1].finish_reason == "completed"
+        (result,) = [event for event in events if event.type == "tool_result"]
+        assert not result.is_error
+        assert "CLI working directory" in result.content
+        request = client.requests[0]
+        assert request.system_prompt.startswith("Custom system prompt\n\nEnvironment:")
+        assert f"Working directory: {tmp_path}" in request.system_prompt
+        assert {schema["name"] for schema in request.tools} == {
+            "ReadFile",
+            "WriteFile",
+            "EditFile",
+            "Bash",
+            "Glob",
+            "Grep",
+        }
 
     monkeypatch.setattr(cli, "create_llm_client", create_client)
     monkeypatch.setattr(cli.TreeJCodeApp, "run", run)

@@ -2,17 +2,30 @@ import asyncio
 
 import pytest
 
+from treejcode.core import AgentLoop
 from treejcode.llm.base import (
     ErrorEvent,
     MessageDoneEvent,
     TextDeltaEvent,
     ThinkingDeltaEvent,
     ThinkingSignatureEvent,
+    ToolUseEvent,
     UsageEvent,
 )
 from treejcode.llm.fake import FakeLLMClient
 from treejcode.session.manager import ConversationManager
-from treejcode.session.models import Message, TokenUsage
+from treejcode.session.models import Message, TokenUsage, ToolResultBlock, ToolUseBlock
+from treejcode.tools import BaseTool, ToolContext, ToolRegistry, ToolResult
+
+
+def _agent(client, tmp_path, *, conversation=None, prompt=None, registry=None):
+    return AgentLoop(
+        client,
+        conversation or ConversationManager(),
+        registry or ToolRegistry(),
+        ToolContext(cwd=tmp_path),
+        base_system_prompt=prompt,
+    )
 
 
 async def _send(pilot, text):
@@ -34,7 +47,7 @@ def _transcript(pilot):
     return "\n".join(str(view.content) for view in pilot.app.query(MessageView))
 
 
-async def test_live_thinking_then_reply_and_multiturn_history():
+async def test_live_thinking_then_reply_and_multiturn_history(tmp_path):
     from treejcode.ui.app import TreeJCodeApp
 
     thinking_visible = asyncio.Event()
@@ -60,7 +73,7 @@ async def test_live_thinking_then_reply_and_multiturn_history():
         model_name="test-model",
     )
     conversation = ConversationManager()
-    app = TreeJCodeApp(client, conversation, "System prompt")
+    app = TreeJCodeApp(_agent(client, tmp_path, conversation=conversation, prompt="System prompt"))
 
     async with app.run_test() as pilot:
         assert "anthropic / test-model" in _status(pilot)
@@ -96,17 +109,17 @@ async def test_live_thinking_then_reply_and_multiturn_history():
         assert client.requests[1].messages[1].text_content() == "First answer [literal]"
         assert client.requests[1].messages[1].content[0].signature == "signed"
         assert client.requests[1].messages[2].text_content() == "Follow-up question"
-        assert client.requests[1].system_prompt == "System prompt"
+        assert client.requests[1].system_prompt.startswith("System prompt\n\nEnvironment:")
     assert client.closed
 
 
 @pytest.mark.parametrize("key", ["shift+enter", "ctrl+j"])
-async def test_newline_key_inserts_at_cursor_and_only_enter_submits(key):
+async def test_newline_key_inserts_at_cursor_and_only_enter_submits(tmp_path, key):
     from treejcode.ui.app import TreeJCodeApp
     from treejcode.ui.widgets import ChatInput
 
     client = FakeLLMClient([[TextDeltaEvent(delta="Answer"), MessageDoneEvent()]])
-    async with TreeJCodeApp(client, ConversationManager()).run_test() as pilot:
+    async with TreeJCodeApp(_agent(client, tmp_path)).run_test() as pilot:
         area = pilot.app.query_one(ChatInput)
         await pilot.press("space", "enter")
         assert client.requests == []
@@ -123,7 +136,7 @@ async def test_newline_key_inserts_at_cursor_and_only_enter_submits(key):
 
 
 @pytest.mark.parametrize("partial", [False, True])
-async def test_ctrl_c_cancels_stream_keeps_app_open_and_allows_next_turn(partial):
+async def test_escape_cancels_stream_keeps_app_open_and_allows_next_turn(tmp_path, partial):
     from treejcode.ui.app import TreeJCodeApp
 
     waiting = asyncio.Event()
@@ -141,13 +154,15 @@ async def test_ctrl_c_cancels_stream_keeps_app_open_and_allows_next_turn(partial
 
     client = FakeLLMClient([reply(), [TextDeltaEvent(delta="New answer"), MessageDoneEvent()]])
     conversation = ConversationManager()
-    async with TreeJCodeApp(client, conversation).run_test() as pilot:
+    async with TreeJCodeApp(
+        _agent(client, tmp_path, conversation=conversation)
+    ).run_test() as pilot:
         await _send(pilot, "Interrupted question")
         await asyncio.wait_for(waiting.wait(), timeout=2)
         await _send(pilot, "Ignored during streaming")
         assert len(client.requests) == 1
 
-        await pilot.press("ctrl+c")
+        await pilot.press("escape")
         await asyncio.wait_for(closed.wait(), timeout=2)
         assert pilot.app.is_running
         assert not client.closed
@@ -167,19 +182,19 @@ async def test_ctrl_c_cancels_stream_keeps_app_open_and_allows_next_turn(partial
         assert client.requests[1].messages == (*expected_history, Message.user_text("New question"))
 
 
-async def test_idle_ctrl_c_exits_and_closes_client():
+async def test_idle_ctrl_c_exits_and_closes_client(tmp_path):
     from treejcode.ui.app import TreeJCodeApp
 
     client = FakeLLMClient()
-    app = TreeJCodeApp(client, ConversationManager())
+    app = TreeJCodeApp(_agent(client, tmp_path))
     async with app.run_test() as pilot:
         await pilot.press("ctrl+c")
         assert client.closed
     assert not app.is_running
 
 
-@pytest.mark.parametrize("quit_key", ["ctrl+q", None])
-async def test_shutdown_cancels_stream_before_closing_client(quit_key):
+@pytest.mark.parametrize("quit_key", ["ctrl+c", "ctrl+q", None])
+async def test_shutdown_cancels_stream_before_closing_client(tmp_path, quit_key):
     from treejcode.ui.app import TreeJCodeApp
 
     waiting = asyncio.Event()
@@ -200,7 +215,7 @@ async def test_shutdown_cancels_stream_before_closing_client(quit_key):
 
     client = RecordingClient([reply()])
     conversation = ConversationManager()
-    app = TreeJCodeApp(client, conversation)
+    app = TreeJCodeApp(_agent(client, tmp_path, conversation=conversation))
     async with app.run_test() as pilot:
         await _send(pilot, "Question")
         await asyncio.wait_for(waiting.wait(), timeout=2)
@@ -214,14 +229,16 @@ async def test_shutdown_cancels_stream_before_closing_client(quit_key):
 
 
 @pytest.mark.parametrize("partial", [False, True])
-async def test_stream_error_returns_to_idle_with_valid_history(partial):
+async def test_stream_error_returns_to_idle_with_valid_history(tmp_path, partial):
     from treejcode.ui.app import TreeJCodeApp
 
     events = [TextDeltaEvent(delta="Partial")] if partial else []
     events.append(ErrorEvent(message="Provider unavailable", status_code=429))
     client = FakeLLMClient([events, [TextDeltaEvent(delta="Retry answer"), MessageDoneEvent()]])
     conversation = ConversationManager()
-    async with TreeJCodeApp(client, conversation).run_test() as pilot:
+    async with TreeJCodeApp(
+        _agent(client, tmp_path, conversation=conversation)
+    ).run_test() as pilot:
         await _send(pilot, "Question")
         await pilot.pause()
         assert "Provider unavailable" in _transcript(pilot)
@@ -235,7 +252,7 @@ async def test_stream_error_returns_to_idle_with_valid_history(partial):
         assert "Retry answer" in _transcript(pilot)
 
 
-async def test_conversation_scrolls_to_latest_line_while_streaming():
+async def test_conversation_scrolls_to_latest_line_while_streaming(tmp_path):
     from treejcode.ui.app import TreeJCodeApp
     from treejcode.ui.widgets import ConversationView
 
@@ -248,7 +265,7 @@ async def test_conversation_scrolls_to_latest_line_while_streaming():
         await finish.wait()
         yield MessageDoneEvent()
 
-    async with TreeJCodeApp(FakeLLMClient([reply()]), ConversationManager()).run_test(
+    async with TreeJCodeApp(_agent(FakeLLMClient([reply()]), tmp_path)).run_test(
         size=(60, 15)
     ) as pilot:
         await _send(pilot, "Question")
@@ -260,7 +277,7 @@ async def test_conversation_scrolls_to_latest_line_while_streaming():
         finish.set()
 
 
-async def test_status_keeps_streaming_state_visible_in_an_80_column_terminal():
+async def test_status_keeps_streaming_state_visible_in_an_80_column_terminal(tmp_path):
     from treejcode.ui.app import TreeJCodeApp
     from treejcode.ui.widgets import StatusBar
 
@@ -273,7 +290,7 @@ async def test_status_keeps_streaming_state_visible_in_an_80_column_terminal():
         await asyncio.Future()
 
     client = FakeLLMClient([reply()], provider_name="anthropic", model_name="claude-sonnet-4-6")
-    async with TreeJCodeApp(client, ConversationManager()).run_test(size=(80, 24)) as pilot:
+    async with TreeJCodeApp(_agent(client, tmp_path)).run_test(size=(80, 24)) as pilot:
         await _send(pilot, "Question")
         await asyncio.wait_for(waiting.wait(), timeout=2)
         await pilot.pause()
@@ -282,3 +299,151 @@ async def test_status_keeps_streaming_state_visible_in_an_80_column_terminal():
         assert "anthropic" in rendered
         assert "Tokens: 1200 in / 420 out (Total: 1620)" in rendered
         assert "State: Streaming..." in rendered
+
+
+async def test_react_tool_views_stream_results_and_preview_without_truncating_history(tmp_path):
+    from treejcode.ui.app import TreeJCodeApp
+    from treejcode.ui.widgets import ToolCallView
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    output = "First line\n" + "long output " * 40 + "END OF FILE"
+
+    async def read(params, ctx):
+        if params["path"] == "failed.txt":
+            return ToolResult(content="File not found", is_error=True)
+        started.set()
+        await release.wait()
+        return ToolResult(content=output)
+
+    registry = ToolRegistry()
+    registry.register(BaseTool("ReadFile", "", {}, "read", read))
+    client = FakeLLMClient(
+        [
+            [
+                TextDeltaEvent(delta="I will read the files."),
+                ToolUseEvent(id="ok", name="ReadFile", input={"path": "main.py"}, block_index=1),
+                ToolUseEvent(
+                    id="error", name="ReadFile", input={"path": "failed.txt"}, block_index=2
+                ),
+                UsageEvent(usage=TokenUsage(input_tokens=5, output_tokens=2)),
+                MessageDoneEvent(stop_reason="tool_use"),
+            ],
+            [
+                TextDeltaEvent(delta="Finished reading."),
+                UsageEvent(usage=TokenUsage(input_tokens=8, output_tokens=3)),
+                MessageDoneEvent(),
+            ],
+        ]
+    )
+    app = TreeJCodeApp(_agent(client, tmp_path, registry=registry))
+    async with app.run_test(size=(105, 25)) as pilot:
+        await _send(pilot, "Read")
+        await asyncio.wait_for(started.wait(), 2)
+        await pilot.pause()
+
+        first, second = app.query(ToolCallView)
+        assert '⚙ ReadFile(path="main.py")' in str(first.content)
+        assert '✗ ReadFile(path="failed.txt")' in str(second.content)
+        assert "File not found" in str(second.content)
+        assert "Running tools (Turn 1/50)..." in _status(pilot)
+        release.set()
+        await pilot.pause()
+        assert '✓ ReadFile(path="main.py")' in str(first.content)
+        assert "ms)" in str(first.content)
+        assert "First line long output" in str(first.content)
+        assert "END OF FILE" not in str(first.content)
+        assert str(first.content).endswith("…")
+        assert "Finished reading." in _transcript(pilot)
+        assert "Tokens: 13 in / 5 out (Total: 18)" in _status(pilot)
+        assert "State: Idle" in _status(pilot)
+    assert client.requests[1].messages[-1].content[0].content == output
+
+
+async def test_shift_tab_toggles_mode_only_while_idle(tmp_path):
+    from treejcode.ui.app import TreeJCodeApp
+    from treejcode.ui.widgets import ChatInput
+
+    waiting = asyncio.Event()
+
+    async def reply():
+        waiting.set()
+        await asyncio.Future()
+        yield MessageDoneEvent()
+
+    client = FakeLLMClient([reply()])
+    app = TreeJCodeApp(_agent(client, tmp_path))
+    async with app.run_test() as pilot:
+        assert "Mode: Default" in _status(pilot)
+        await pilot.press("shift+tab")
+        assert "Mode: Plan" in _status(pilot)
+        assert app.agent.mode == "plan"
+        await _send(pilot, "Plan")
+        await asyncio.wait_for(waiting.wait(), 2)
+        await pilot.press("shift+tab")
+        assert app.agent.mode == "plan"
+        assert "Plan Mode" in client.requests[0].system_prompt
+        assert app.query_one(ChatInput).read_only
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not app.query_one(ChatInput).read_only
+        await pilot.press("shift+tab")
+        assert "Mode: Default" in _status(pilot)
+        assert app.agent.mode == "default"
+
+
+async def test_escape_interrupts_tool_and_allows_a_followup(tmp_path):
+    from treejcode.ui.app import TreeJCodeApp
+    from treejcode.ui.widgets import ChatInput, ToolCallView
+
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def slow(params, ctx):
+        try:
+            started.set()
+            await asyncio.Future()
+        finally:
+            stopped.set()
+
+    registry = ToolRegistry()
+    registry.register(BaseTool("Slow", "", {}, "command", slow))
+    client = FakeLLMClient(
+        [
+            [ToolUseEvent(id="slow", name="Slow"), MessageDoneEvent()],
+            [TextDeltaEvent(delta="Still here"), MessageDoneEvent()],
+        ]
+    )
+    app = TreeJCodeApp(_agent(client, tmp_path, registry=registry))
+    async with app.run_test() as pilot:
+        await _send(pilot, "Run slow tool")
+        await asyncio.wait_for(started.wait(), 2)
+        await pilot.press("escape")
+        await asyncio.wait_for(stopped.wait(), 2)
+        await pilot.pause()
+        assert "[Cancelled]" in _transcript(pilot)
+        assert str(app.query_one(ToolCallView).content).startswith("✗ Slow")
+        assert not app.query_one(ChatInput).read_only
+        assert "State: Idle" in _status(pilot)
+        assert app.is_running and not client.closed
+        await _send(pilot, "Continue")
+        await pilot.pause()
+        assert "Still here" in _transcript(pilot)
+
+
+async def test_initial_transcript_displays_tool_history(tmp_path):
+    from treejcode.ui.app import TreeJCodeApp
+
+    conversation = ConversationManager()
+    conversation.begin_user_turn("Read")
+    conversation.commit_assistant_turn(
+        [ToolUseBlock(id="old", name="ReadFile", input={"path": "old.txt"})]
+    )
+    conversation.add_tool_results([ToolResultBlock(tool_use_id="old", content="Past result")])
+    conversation.commit_assistant_turn([Message.assistant_text("Past answer").content[0]])
+    app = TreeJCodeApp(_agent(FakeLLMClient(), tmp_path, conversation=conversation))
+    async with app.run_test() as pilot:
+        transcript = _transcript(pilot)
+        assert 'ReadFile(path="old.txt")' in transcript
+        assert "Past result" in transcript
+        assert "Past answer" in transcript
