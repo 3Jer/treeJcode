@@ -1,8 +1,9 @@
 """Shared work directory and filesystem conventions."""
 
+import asyncio
 import os
 import stat
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from uuid import uuid4
 
@@ -23,6 +24,27 @@ IGNORED_DIRS = frozenset(
 
 def resolve_path(path: str, ctx: ToolContext) -> Path:
     return ctx.cwd / path
+
+
+async def run_file_mutation[T, **P](
+    mutate: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
+) -> T:
+    worker = asyncio.create_task(asyncio.to_thread(mutate, *args, **kwargs))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        # A running thread cannot be cancelled. Finish publishing or cleaning up before
+        # allowing another tool or turn to modify the same file.
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not worker.cancelled():
+            worker.exception()
+        raise
 
 
 def is_binary_file(path: Path) -> bool:

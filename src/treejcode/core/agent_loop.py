@@ -1,0 +1,378 @@
+"""Run ReAct turns and preserve valid conversation history on interruption."""
+
+from __future__ import annotations
+
+import asyncio
+import platform
+from collections.abc import AsyncGenerator, Sequence
+from contextlib import aclosing
+from typing import Any
+
+from treejcode.config import AgentConfig, AgentMode
+from treejcode.core._cancellation import Cancellation, RunCancelled, join_tasks
+from treejcode.core.events import (
+    AgentErrorEvent,
+    AgentEvent,
+    FinishReason,
+    LoopCompleteEvent,
+    TextDeltaAgentEvent,
+    ThinkingDeltaAgentEvent,
+    TurnCompleteEvent,
+    UsageAgentEvent,
+)
+from treejcode.core.plan_mode import PlanModeMiddleware
+from treejcode.core.prompt import PromptBuilder, build_system_prompt
+from treejcode.core.scheduler import execute_tool_batches, partition_tool_calls
+from treejcode.core.state import TurnDecision, classify_turn, is_max_tokens_stop
+from treejcode.llm.base import (
+    ErrorEvent,
+    LLMClient,
+    MessageDoneEvent,
+    StreamEvent,
+    TextDeltaEvent,
+    ThinkingDeltaEvent,
+    UsageEvent,
+)
+from treejcode.session.manager import ConversationManager, StreamTurnAccumulator
+from treejcode.session.models import (
+    Message,
+    TextBlock,
+    ThinkingBlock,
+    TokenUsage,
+    ToolResultBlock,
+    ToolUseBlock,
+)
+from treejcode.tools import Tool, ToolContext, ToolRegistry, ToolResult
+
+type _StreamItem = StreamEvent | Exception | asyncio.CancelledError | None
+
+
+class _ResponseError(RuntimeError):
+    def __init__(self, event: ErrorEvent) -> None:
+        super().__init__(event.message)
+        self.status_code = event.status_code
+
+
+class AgentLoop:
+    def __init__(
+        self,
+        client: LLMClient,
+        conversation: ConversationManager,
+        registry: ToolRegistry,
+        tool_context: ToolContext,
+        *,
+        config: AgentConfig | None = None,
+        base_system_prompt: str | None = None,
+        os_name: str | None = None,
+        prompt_builder: PromptBuilder | None = None,
+    ) -> None:
+        self._client = client
+        self._conversation = conversation
+        self._registry = registry
+        self._tool_context = tool_context
+        self._config = config.model_copy() if config is not None else AgentConfig()
+        self._base_system_prompt = base_system_prompt
+        self._os_name = platform.system() if os_name is None else os_name
+        self._prompt_builder = prompt_builder if prompt_builder is not None else build_system_prompt
+        self._plan_mode = PlanModeMiddleware(
+            get_mode=lambda: self.mode, plan_file=self._config.plan_file
+        )
+        self._running = False
+
+    @property
+    def provider_name(self) -> str:
+        return self._client.provider_name
+
+    @property
+    def model_name(self) -> str:
+        return self._client.model_name
+
+    @property
+    def conversation(self) -> ConversationManager:
+        return self._conversation
+
+    @property
+    def config(self) -> AgentConfig:
+        return self._config.model_copy()
+
+    @property
+    def mode(self) -> AgentMode:
+        return self._config.mode
+
+    @property
+    def is_running(self) -> bool:
+        return self._running
+
+    def set_mode(self, mode: AgentMode) -> None:
+        if self._running:
+            raise RuntimeError("Cannot change mode while AgentLoop is running.")
+        self._config.mode = mode
+
+    def toggle_mode(self) -> AgentMode:
+        self.set_mode("default" if self.mode == "plan" else "plan")
+        return self.mode
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+    async def run(
+        self, user_message: str, *, cancel_event: asyncio.Event | None = None
+    ) -> AsyncGenerator[AgentEvent, None]:
+        if self._running:
+            raise RuntimeError("AgentLoop is already running.")
+        if cancel_event is not None and cancel_event.is_set():
+            yield self._complete("cancelled", 0)
+            return
+
+        self._running = True
+        try:
+            self._conversation.begin_user_turn(user_message)
+            accumulator = StreamTurnAccumulator()
+            pending: StreamTurnAccumulator | None = accumulator
+            tool_uses: list[ToolUseBlock] = []
+            results: dict[str, ToolResultBlock] = {}
+            iteration = 0
+            final_text = ""
+            try:
+                async with Cancellation(cancel_event) as cancellation:
+                    for next_iteration in range(1, self._config.max_iterations + 1):
+                        cancellation.check()
+                        iteration = next_iteration
+                        async with aclosing(
+                            self._stream_turn(accumulator, iteration, cancellation)
+                        ) as stream:
+                            async for event in stream:
+                                yield event
+
+                        blocks = accumulator.blocks
+                        stop_reason = accumulator.stop_reason
+                        has_calls = classify_turn(blocks, stop_reason) == TurnDecision.CONTINUE
+                        iteration_limit = has_calls and iteration == self._config.max_iterations
+                        if iteration_limit:
+                            assistant = self._recover_stream(
+                                accumulator, "[Max iterations reached]", force=True
+                            )
+                            assert assistant is not None
+                        else:
+                            call_ids = [
+                                block.id for block in blocks if isinstance(block, ToolUseBlock)
+                            ]
+                            if len(call_ids) != len(set(call_ids)):
+                                raise ValueError("The response contains duplicate tool call IDs.")
+                            assistant = self._conversation.commit_assistant_turn(
+                                blocks, accumulator.usage
+                            )
+
+                        pending = None
+                        tool_uses = assistant.tool_uses()
+                        text = assistant.text_content()
+                        yield TurnCompleteEvent(
+                            iteration=iteration,
+                            stop_reason=stop_reason,
+                            has_tool_use=has_calls,
+                            text=text,
+                        )
+                        if iteration_limit:
+                            finish_reason: FinishReason = "max_iterations"
+                            final_text = text
+                            break
+                        if not has_calls:
+                            finish_reason = (
+                                "max_tokens" if is_max_tokens_stop(stop_reason) else "completed"
+                            )
+                            final_text = text
+                            break
+
+                        batches = partition_tool_calls(tool_uses, self._registry)
+                        async with aclosing(
+                            execute_tool_batches(
+                                batches,
+                                execute=self._execute_tool,
+                                config=self._config,
+                                cancellation=cancellation,
+                                iteration=iteration,
+                                results=results,
+                            )
+                        ) as tool_events:
+                            async for event in tool_events:
+                                yield event
+                        self._conversation.add_tool_results(
+                            [results[call.id] for call in tool_uses]
+                        )
+                        tool_uses = []
+                        results.clear()
+                        accumulator = StreamTurnAccumulator()
+                        pending = accumulator
+            except RunCancelled:
+                self._recover(pending, tool_uses, results, "[Cancelled]")
+                finish_reason = "cancelled"
+            except Exception as exc:
+                self._recover(pending, tool_uses, results, "[Error]")
+                status_code = exc.status_code if isinstance(exc, _ResponseError) else None
+                yield AgentErrorEvent(
+                    message=str(exc) or type(exc).__name__,
+                    status_code=status_code,
+                    iteration=iteration,
+                )
+                finish_reason = "error"
+            except BaseException:
+                self._recover(pending, tool_uses, results, "[Cancelled]")
+                raise
+
+            yield self._complete(finish_reason, iteration, final_text)
+        finally:
+            self._running = False
+
+    async def _stream_turn(
+        self, accumulator: StreamTurnAccumulator, iteration: int, cancellation: Cancellation
+    ) -> AsyncGenerator[ThinkingDeltaAgentEvent | TextDeltaAgentEvent | UsageAgentEvent, None]:
+        prompt = self._prompt_builder(
+            self._base_system_prompt,
+            cwd=self._tool_context.cwd,
+            os_name=self._os_name,
+            mode=self.mode,
+            plan_file=self._config.plan_file,
+        )
+        previous_usage = self._conversation.total_usage
+        demand = asyncio.Event()
+        closing = asyncio.Event()
+        events: asyncio.Queue[_StreamItem] = asyncio.Queue()
+        reader = asyncio.create_task(
+            self._read_provider_stream(prompt, demand, closing, events, cancellation)
+        )
+        try:
+            while True:
+                cancellation.check()
+                demand.set()
+                event = await cancellation.wait(events.get())
+                if event is None:
+                    raise RuntimeError("The response stream ended unexpectedly.")
+                if isinstance(event, BaseException):
+                    raise event
+                accumulator.consume(event)
+                match event:
+                    case ThinkingDeltaEvent(delta=delta):
+                        yield ThinkingDeltaAgentEvent(delta=delta, iteration=iteration)
+                    case TextDeltaEvent(delta=delta):
+                        yield TextDeltaAgentEvent(delta=delta, iteration=iteration)
+                    case UsageEvent():
+                        turn_usage = accumulator.usage
+                        yield UsageAgentEvent(
+                            turn_usage=turn_usage,
+                            total_usage=TokenUsage(
+                                input_tokens=previous_usage.input_tokens + turn_usage.input_tokens,
+                                output_tokens=previous_usage.output_tokens
+                                + turn_usage.output_tokens,
+                            ),
+                            iteration=iteration,
+                        )
+                    case ErrorEvent():
+                        raise _ResponseError(event)
+                    case MessageDoneEvent():
+                        return
+        finally:
+            if not reader.done() and not reader.cancelling() and not closing.is_set():
+                reader.cancel()
+            await join_tasks(reader)
+
+    async def _read_provider_stream(
+        self,
+        prompt: str,
+        demand: asyncio.Event,
+        closing: asyncio.Event,
+        events: asyncio.Queue[_StreamItem],
+        cancellation: Cancellation,
+    ) -> None:
+        # Keep stream creation, iteration and closure in one task and read only on demand.
+        try:
+            cancellation.check()
+            stream = self._client.stream_chat(
+                system_prompt=prompt,
+                messages=self._conversation.messages,
+                tools=self._registry.get_schemas() or None,
+            )
+            try:
+                while True:
+                    await demand.wait()
+                    demand.clear()
+                    cancellation.check()
+                    event = await anext(stream, None)
+                    if event is None or isinstance(event, (ErrorEvent, MessageDoneEvent)):
+                        break
+                    events.put_nowait(event)
+            finally:
+                closing.set()
+                close = getattr(stream, "aclose", None)
+                if close is not None:
+                    await close()
+        except (Exception, asyncio.CancelledError) as exc:
+            events.put_nowait(exc)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+        else:
+            events.put_nowait(event)
+
+    async def _execute_tool(self, call: ToolUseBlock) -> ToolResult:
+        tool = self._registry.get(call.name)
+        if tool is None or not self._registry.is_enabled(call.name):
+            return await self._registry.execute(call.name, call.input, self._tool_context)
+        return await self._plan_mode(tool, call.input, self._tool_context, self._execute_registered)
+
+    async def _execute_registered(
+        self, tool: Tool, params: dict[str, Any], context: ToolContext
+    ) -> ToolResult:
+        return await self._registry.execute(tool.name, params, context)
+
+    def _recover_stream(
+        self, accumulator: StreamTurnAccumulator, fallback: str, *, force: bool = False
+    ) -> Message | None:
+        safe_blocks = [block for block in accumulator.blocks if not isinstance(block, ToolUseBlock)]
+        for block in safe_blocks:
+            if isinstance(block, ThinkingBlock) and not block.signature:
+                block.is_partial = True
+        if force or any(
+            isinstance(block, ToolResultBlock) for block in self._conversation.messages[-1].content
+        ):
+            if not any(
+                (isinstance(block, TextBlock) and block.text)
+                or (isinstance(block, ThinkingBlock) and block.thinking)
+                for block in safe_blocks
+            ):
+                safe_blocks = [TextBlock(text=fallback)]
+            return self._conversation.commit_assistant_turn(safe_blocks, accumulator.usage)
+        self._conversation.abort_pending_turn(safe_blocks, accumulator.usage)
+        return None
+
+    def _recover(
+        self,
+        pending: StreamTurnAccumulator | None,
+        tool_uses: Sequence[ToolUseBlock],
+        results: dict[str, ToolResultBlock],
+        fallback: str,
+    ) -> None:
+        if pending is not None:
+            self._recover_stream(pending, fallback)
+        if tool_uses:
+            message = (
+                "Tool execution cancelled by user."
+                if fallback == "[Cancelled]"
+                else "Tool execution interrupted by an error."
+            )
+            self._conversation.add_tool_results(
+                [
+                    results.get(call.id)
+                    or ToolResultBlock(tool_use_id=call.id, content=message, is_error=True)
+                    for call in tool_uses
+                ]
+            )
+            self._conversation.commit_assistant_turn([TextBlock(text=fallback)])
+
+    def _complete(
+        self, reason: FinishReason, iteration: int, final_text: str = ""
+    ) -> LoopCompleteEvent:
+        return LoopCompleteEvent(
+            finish_reason=reason,
+            iterations=iteration,
+            final_text=final_text,
+            total_usage=self._conversation.total_usage,
+        )

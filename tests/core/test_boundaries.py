@@ -1,0 +1,28 @@
+import ast
+from pathlib import Path
+
+import pytest
+
+_PACKAGE = Path(__file__).resolve().parents[2] / "src" / "treejcode"
+
+
+@pytest.mark.parametrize(
+    ("layer", "forbidden"),
+    [
+        ("core", {"treejcode.ui", "textual", "ui"}),
+        ("ui", {"treejcode.llm", "llm", "LLMClient", "StreamEvent", "StreamTurnAccumulator"}),
+    ],
+)
+def test_layers_only_import_their_side_of_the_engine_boundary(layer, forbidden):
+    paths = tuple((_PACKAGE / layer).rglob("*.py"))
+    assert paths
+    for path in paths:
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import | ast.ImportFrom):
+                names = [alias.name for alias in node.names]
+                if isinstance(node, ast.ImportFrom) and node.module:
+                    names.append(node.module)
+                for name in names:
+                    assert not any(
+                        name == root or name.startswith(f"{root}.") for root in forbidden
+                    ), f"{path.name}:{node.lineno} imports {name}"

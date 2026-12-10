@@ -162,3 +162,53 @@ async def test_failed_write_preserves_existing_file(
     assert result.is_error and "simulated short write" in result.content
     assert path.read_bytes() == b"old"
     assert sorted(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        ("WriteFile", {"content": "new"}),
+        ("EditFile", {"old_string": "old", "new_string": "new"}),
+    ],
+)
+async def test_cancelled_write_joins_worker_before_returning(
+    tmp_path, run_tool, monkeypatch, name, arguments
+):
+    import asyncio
+    from pathlib import Path
+    from threading import Event
+
+    destination = tmp_path / "data"
+    destination.write_bytes(b"old")
+    loop = asyncio.get_running_loop()
+    publishing = asyncio.Event()
+    published = asyncio.Event()
+    release = Event()
+    replace = Path.replace
+
+    def gated_replace(source, target):
+        if target != destination:
+            return replace(source, target)
+        loop.call_soon_threadsafe(publishing.set)
+        assert release.wait(timeout=5), "test did not release the file publication"
+        try:
+            return replace(source, target)
+        finally:
+            loop.call_soon_threadsafe(published.set)
+
+    monkeypatch.setattr(Path, "replace", gated_replace)
+    task = asyncio.create_task(run_tool(name, path="data", **arguments))
+    try:
+        await asyncio.wait_for(publishing.wait(), timeout=2)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        assert destination.read_bytes() == b"old"
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.wait_for(published.wait(), timeout=2)
+
+    assert task.cancelled()
+    assert destination.read_bytes() == b"new"
+    assert sorted(tmp_path.iterdir()) == [destination]

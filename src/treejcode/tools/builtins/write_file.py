@@ -1,11 +1,15 @@
 """Create or overwrite a UTF-8 text file."""
 
-import asyncio
 from pathlib import Path
 from typing import Any
 
 from treejcode.tools.base import BaseTool, ToolContext, ToolResult
-from treejcode.tools.builtins._fs import check_regular_file, replace_file, resolve_path
+from treejcode.tools.builtins._fs import (
+    check_regular_file,
+    replace_file,
+    resolve_path,
+    run_file_mutation,
+)
 
 
 def create_write_file() -> BaseTool:
@@ -35,7 +39,7 @@ def create_write_file() -> BaseTool:
 
 
 async def _execute(params: dict[str, Any], ctx: ToolContext) -> ToolResult:
-    return await asyncio.to_thread(_write, resolve_path(params["path"], ctx), params["content"])
+    return await run_file_mutation(_write, resolve_path(params["path"], ctx), params["content"])
 
 
 def _write(path: Path, content: str) -> ToolResult:

@@ -1,0 +1,81 @@
+"""Events emitted by the agent, independent of terminal and provider protocols."""
+
+from typing import Any, Literal
+
+from pydantic import BaseModel
+
+from treejcode.session.models import TokenUsage
+
+type FinishReason = Literal["completed", "max_tokens", "max_iterations", "cancelled", "error"]
+
+
+class ThinkingDeltaAgentEvent(BaseModel):
+    type: Literal["thinking_delta"] = "thinking_delta"
+    delta: str
+    iteration: int
+
+
+class TextDeltaAgentEvent(BaseModel):
+    type: Literal["text_delta"] = "text_delta"
+    delta: str
+    iteration: int
+
+
+class ToolUseStartEvent(BaseModel):
+    type: Literal["tool_use_start"] = "tool_use_start"
+    tool_use_id: str
+    name: str
+    input: dict[str, Any]
+    iteration: int
+
+
+class ToolResultEvent(BaseModel):
+    type: Literal["tool_result"] = "tool_result"
+    tool_use_id: str
+    name: str
+    content: str
+    is_error: bool
+    duration_ms: int
+    iteration: int
+
+
+class UsageAgentEvent(BaseModel):
+    type: Literal["usage"] = "usage"
+    turn_usage: TokenUsage
+    total_usage: TokenUsage
+    iteration: int
+
+
+class TurnCompleteEvent(BaseModel):
+    type: Literal["turn_complete"] = "turn_complete"
+    iteration: int
+    stop_reason: str | None
+    has_tool_use: bool
+    text: str
+
+
+class AgentErrorEvent(BaseModel):
+    type: Literal["error"] = "error"
+    message: str
+    status_code: int | None = None
+    iteration: int = 0
+
+
+class LoopCompleteEvent(BaseModel):
+    type: Literal["loop_complete"] = "loop_complete"
+    finish_reason: FinishReason
+    iterations: int
+    final_text: str
+    total_usage: TokenUsage
+
+
+type AgentEvent = (
+    ThinkingDeltaAgentEvent
+    | TextDeltaAgentEvent
+    | ToolUseStartEvent
+    | ToolResultEvent
+    | UsageAgentEvent
+    | TurnCompleteEvent
+    | AgentErrorEvent
+    | LoopCompleteEvent
+)

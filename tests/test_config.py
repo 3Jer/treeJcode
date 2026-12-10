@@ -1,6 +1,7 @@
 import os
 
 import pytest
+from pydantic import ValidationError
 
 pytestmark = pytest.mark.usefixtures("isolated_config")
 
@@ -102,3 +103,46 @@ def test_dotenv_interpolation_prefers_the_process_environment(monkeypatch, tmp_p
     monkeypatch.setenv("OPENAI_API_KEY", "process-test-key")
 
     assert AppConfig.from_env().llm.api_key == "process-test-key"
+
+
+def test_agent_defaults_preserve_existing_app_construction():
+    from treejcode.config import AgentConfig, AppConfig, LLMConfig
+
+    assert AppConfig(llm=LLMConfig()).agent == AgentConfig(
+        max_iterations=50,
+        max_tool_concurrency=8,
+        mode="default",
+        plan_file="plan.md",
+        tool_timeout_seconds=None,
+    )
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"max_iterations": 0},
+        {"max_tool_concurrency": 0},
+        {"plan_file": "   "},
+        {"tool_timeout_seconds": 0},
+        {"mode": "invalid"},
+    ],
+)
+def test_agent_config_rejects_invalid_options(options):
+    from treejcode.config import AgentConfig
+
+    with pytest.raises(ValidationError):
+        AgentConfig(**options)
+
+
+def test_agent_config_reads_environment(monkeypatch, isolated_config):
+    from treejcode.config import AppConfig
+
+    monkeypatch.setenv("TREEJCODE_MAX_ITERATIONS", "7")
+    monkeypatch.setenv("TREEJCODE_MAX_TOOL_CONCURRENCY", "3")
+    monkeypatch.setenv("TREEJCODE_PLAN_FILE", "  implementation.md ")
+    monkeypatch.setenv("TREEJCODE_TOOL_TIMEOUT", "1.5")
+
+    agent = AppConfig.from_env().agent
+    assert (agent.max_iterations, agent.max_tool_concurrency) == (7, 3)
+    assert agent.plan_file == "implementation.md"
+    assert agent.tool_timeout_seconds == 1.5

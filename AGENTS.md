@@ -4,7 +4,7 @@ This file governs all AI coding agents (including Codex + Superpowers) working i
 
 ## 1. Project Overview
 `treeJcode` is a modular Python Coding Agent built incrementally across 14 milestone versions (`v2.0` → `v15.0`).
-See `docs/architecture.md` for the full 5-layer roadmap and module boundaries.
+See `ARCHITECTURE.md` at the repository root for the full 5-layer roadmap, module boundaries, current milestone status, and implemented interface contracts.
 
 ## 2. Tech Stack & Commands
 - **Language**: Python >= 3.12 (currently running Python 3.14 in WSL)
@@ -25,9 +25,9 @@ uv run ruff format --check src tests
 uv run treejcode                 # launch TUI
 ```
 
-## 3. Working with Superpowers & Specs
-- Every milestone has an approved design spec in `docs/specs/vX.0-<slug>.md`.
-- **When given an approved spec**: Treat `docs/specs/vX.0-<slug>.md` as the finalized design. Skip `brainstorming` unless the user explicitly asks to revise the spec, and start from `writing-plans` → TDD implementation → verification.
+## 3. Working with Notes, Specs & Superpowers
+- **Design / Spec phase (per chapter)**: The user only writes study content in `coding agent/笔记/ch<N>.md` (not a first-draft design). The architecture agent reads `ARCHITECTURE.md`, `AGENTS.md`, `coding agent/文档/ch<N>.md`, and `coding agent/笔记/ch<N>.md`, drafts the first-version design framework (`# 设计框架` / `## 第一版`) along with edge cases/trade-offs for brainstorming, and once approved appends it to the end of `coding agent/笔记/ch<N>.md`, archives pitfalls in `coding agent/问题/ch<N>.md`, and writes `docs/specs/v<N>.0-<slug>.md`.
+- **Implementation phase (Codex + Superpowers)**: Every milestone has an approved design spec in `docs/specs/vX.0-<slug>.md`. Treat it as the finalized design: skip `brainstorming` unless the user explicitly asks to revise the spec, and start from `writing-plans` → TDD implementation → verification.
 - **Strictly honor `Non-Goals`**: Never implement features scheduled for future versions (e.g., do not add Tool Calling or Agent Loop in `v2.0`). Clean extension points are good; speculative future implementations are forbidden.
 - **Never read or copy code from unrelated chapters**; stay focused on the active spec and existing codebase.
 

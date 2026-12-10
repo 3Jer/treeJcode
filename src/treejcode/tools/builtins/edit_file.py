@@ -1,6 +1,5 @@
 """Replace exact text in an existing file."""
 
-import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +9,7 @@ from treejcode.tools.builtins._fs import (
     is_binary_file,
     replace_file,
     resolve_path,
+    run_file_mutation,
 )
 
 
@@ -43,7 +43,7 @@ def create_edit_file() -> BaseTool:
 
 
 async def _execute(params: dict[str, Any], ctx: ToolContext) -> ToolResult:
-    return await asyncio.to_thread(
+    return await run_file_mutation(
         _edit,
         resolve_path(params["path"], ctx),
         params["old_string"],

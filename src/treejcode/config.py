@@ -22,6 +22,14 @@ _ENV_FIELDS = {
 }
 
 
+_AGENT_ENV_FIELDS = {
+    "max_iterations": "TREEJCODE_MAX_ITERATIONS",
+    "max_tool_concurrency": "TREEJCODE_MAX_TOOL_CONCURRENCY",
+    "plan_file": "TREEJCODE_PLAN_FILE",
+    "tool_timeout_seconds": "TREEJCODE_TOOL_TIMEOUT",
+}
+
+
 class LLMConfig(BaseModel):
     model_config = ConfigDict(hide_input_in_errors=True)
 
@@ -54,8 +62,29 @@ class LLMConfig(BaseModel):
         return self
 
 
+type AgentMode = Literal["default", "plan"]
+
+
+class AgentConfig(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    max_iterations: int = Field(default=50, ge=1)
+    max_tool_concurrency: int = Field(default=8, ge=1)
+    mode: AgentMode = "default"
+    plan_file: str = "plan.md"
+    tool_timeout_seconds: float | None = Field(default=None, gt=0)
+
+    @field_validator("plan_file")
+    @classmethod
+    def normalize_plan_file(cls, value: str) -> str:
+        if not (path := value.strip()):
+            raise ValueError("plan_file must not be empty")
+        return path
+
+
 class AppConfig(BaseModel):
     llm: LLMConfig
+    agent: AgentConfig = Field(default_factory=AgentConfig)
 
     @classmethod
     def from_env(cls) -> Self:
@@ -69,4 +98,10 @@ class AppConfig(BaseModel):
         values["api_key"] = (
             settings.get("TREEJCODE_API_KEY") or settings.get(f"{provider.upper()}_API_KEY") or ""
         )
-        return cls(llm=LLMConfig.model_validate(values))
+        agent_values = {
+            field: settings[key] for field, key in _AGENT_ENV_FIELDS.items() if key in settings
+        }
+        return cls(
+            llm=LLMConfig.model_validate(values),
+            agent=AgentConfig.model_validate(agent_values),
+        )

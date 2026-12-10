@@ -15,6 +15,7 @@ class ThinkingBlock(BaseModel):
     type: Literal["thinking"] = "thinking"
     thinking: str
     signature: str | None = None
+    is_partial: bool = Field(default=False, exclude=True)
 
 
 class ToolUseBlock(BaseModel):
