@@ -9,6 +9,22 @@ _PACKAGE = Path(__file__).resolve().parents[2] / "src" / "treejcode"
 @pytest.mark.parametrize(
     ("layer", "forbidden"),
     [
+        (
+            "security",
+            {"treejcode.ui", "textual", "treejcode.llm", "treejcode.core", "ui", "llm", "core"},
+        ),
+        (
+            "tools",
+            {
+                "treejcode.security",
+                "treejcode.core",
+                "treejcode.ui",
+                "textual",
+                "security",
+                "core",
+                "ui",
+            },
+        ),
         ("core", {"treejcode.ui", "textual", "ui"}),
         ("ui", {"treejcode.llm", "llm", "LLMClient", "StreamEvent", "StreamTurnAccumulator"}),
     ],

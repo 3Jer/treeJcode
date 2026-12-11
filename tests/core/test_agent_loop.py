@@ -15,6 +15,7 @@ from treejcode.llm.base import (
     UsageEvent,
 )
 from treejcode.llm.fake import FakeLLMClient
+from treejcode.security.models import SecurityConfig
 from treejcode.session.manager import ConversationManager
 from treejcode.session.models import Message, TokenUsage, ToolResultBlock
 from treejcode.tools import BaseTool, ToolContext, ToolRegistry, ToolResult, setup_default_tools
@@ -23,10 +24,13 @@ _DONE = MessageDoneEvent()
 _FOLLOWUP = [TextDeltaEvent(delta="Follow-up answer"), _DONE]
 
 
-def _make_agent(tmp_path, responses, *, registry=None, config=None):
+def _make_agent(tmp_path, responses, *, registry=None, config=None, **options):
     from treejcode.core import AgentLoop
 
     client = FakeLLMClient(responses)
+    options.setdefault(
+        "security_config", SecurityConfig(sandbox_mode="off", global_config_dir=tmp_path / "global")
+    )
     agent = AgentLoop(
         client,
         ConversationManager(),
@@ -34,6 +38,7 @@ def _make_agent(tmp_path, responses, *, registry=None, config=None):
         ToolContext(cwd=tmp_path),
         config=config,
         os_name="OfflineOS",
+        **options,
     )
     return agent, client
 
@@ -136,6 +141,7 @@ async def test_four_turn_react_flow_updates_history_and_enabled_schemas(tmp_path
             [TextDeltaEvent(delta="Edited"), _DONE],
         ],
         registry=registry,
+        config=AgentConfig(mode="acceptEdits"),
     )
 
     events = await _run(agent)
@@ -366,6 +372,7 @@ async def test_tool_interrupt_preserves_finished_results_and_fills_unfinished(tm
             _FOLLOWUP,
         ],
         registry=registry,
+        config=AgentConfig(mode="bypassPermissions"),
     )
 
     task = asyncio.create_task(_run(agent, cancel_event=cancel))
@@ -540,9 +547,11 @@ async def test_prompt_snapshots_environment_and_projects_mode_and_custom_reminde
         ToolContext(cwd=tmp_path),
         os_name="OfflineOS",
         reminder_providers=[CustomReminders()],
+        security_config=SecurityConfig(sandbox_mode="off", global_config_dir=tmp_path / "global"),
     )
     assert collected == []
     assert (await _run(agent, "Default"))[-1].finish_reason == "completed"
+    assert agent.toggle_mode() == "acceptEdits"
     assert agent.toggle_mode() == "plan"
     assert (await _run(agent, "Plan"))[-1].finish_reason == "completed"
     assert agent.toggle_mode() == "default"
@@ -616,7 +625,11 @@ async def test_explicit_pipeline_and_environment_are_used_directly(tmp_path, mon
 
     environment = EnvironmentContext(tmp_path, "SnapshotOS", "2026-12-11")
     agent = AgentLoop(
-        *args, prompt_pipeline=pipeline, environment=environment, config=AgentConfig(mode="plan")
+        *args,
+        prompt_pipeline=pipeline,
+        environment=environment,
+        config=AgentConfig(mode="plan"),
+        security_config=SecurityConfig(sandbox_mode="off", global_config_dir=tmp_path / "global"),
     )
     assert (await _run(agent))[-1].finish_reason == "completed"
     (request,) = client.requests
@@ -674,7 +687,12 @@ async def test_external_cancel_lets_already_cancelled_tool_finish_cleanup(tmp_pa
 
     registry = ToolRegistry()
     _register(registry, execute, category="command")
-    agent, _ = _make_agent(tmp_path, [_tool_turn(_call("tool")), _FOLLOWUP], registry=registry)
+    agent, _ = _make_agent(
+        tmp_path,
+        [_tool_turn(_call("tool")), _FOLLOWUP],
+        registry=registry,
+        config=AgentConfig(mode="bypassPermissions"),
+    )
     task = asyncio.create_task(_run(agent, cancel_event=cancel))
     try:
         await asyncio.wait_for(started.wait(), 2)
@@ -711,3 +729,184 @@ async def test_tool_start_event_does_not_share_nested_arguments_with_execution(t
         assert [event async for event in stream][-1].finish_reason == "completed"
 
     assert client.requests[1].messages[-2].tool_uses()[0].input == {"nested": {"value": "model"}}
+
+
+async def test_blacklist_and_user_denial_return_results_and_model_continues(tmp_path):
+    requests = []
+
+    class Deny:
+        async def request_approval(self, request):
+            requests.append(request)
+            return "deny"
+
+    agent, client = _make_agent(
+        tmp_path,
+        [
+            _tool_turn(
+                _call("unsafe", "Bash", command="rm -rf /"),
+                _call("write", "WriteFile", 1, path="draft", content="unapproved"),
+            ),
+            _FOLLOWUP,
+        ],
+        registry=setup_default_tools(ToolRegistry()),
+        security_config=SecurityConfig(sandbox_mode="off", global_config_dir=tmp_path / "global"),
+        approval_handler=Deny(),
+        interactive_permissions=True,
+    )
+    events = await _run(agent)
+    assert [request.tool_use_id for request in requests] == ["write"]
+    assert not any(event.type == "permission_request" for event in events)
+    unsafe, write = _result_blocks(client.requests[1].messages[-1])
+    assert unsafe.is_error and "blacklist" in unsafe.content
+    assert write.is_error and "denied by user" in write.content
+    assert events[-1].finish_reason == "completed"
+    assert not (tmp_path / "draft").exists()
+
+
+async def test_cancel_pending_permission_records_result_and_ignores_late_response(tmp_path):
+    cancel = asyncio.Event()
+    agent, _ = _make_agent(
+        tmp_path,
+        [_tool_turn(_call("write", "WriteFile", path="draft", content="no")), _FOLLOWUP],
+        registry=setup_default_tools(ToolRegistry()),
+        interactive_permissions=True,
+    )
+    async with aclosing(agent.run("question", cancel_event=cancel)) as stream:
+        async for event in stream:
+            if event.type == "permission_request":
+                assert event.model_dump()["tool_use_id"] == "write"
+                assert event.iteration == 1
+                cancel.set()
+                break
+        else:
+            pytest.fail("No approval request received")
+        assert (await anext(stream)).finish_reason == "cancelled"
+    assert not agent.respond_permission(event.request_id, "allow_once")
+    (result,) = _result_blocks(agent.conversation.messages[-2])
+    assert result.is_error and result.content == "Tool execution cancelled by user."
+    assert not (tmp_path / "draft").exists()
+    await _assert_resumable(agent)
+
+
+async def test_interactive_approval_wait_excluded_from_timeout_and_duration(tmp_path, monkeypatch):
+    import time
+
+    real_monotonic = time.monotonic
+    clock_offset = 0.0
+
+    def clock():
+        return real_monotonic() + clock_offset
+
+    monkeypatch.setattr("treejcode.core.scheduler.time", type("Clock", (), {"monotonic": clock}))
+    registry = ToolRegistry()
+
+    async def execute(params, ctx):
+        return ToolResult(content="ran")
+
+    _register(registry, execute, category="write")
+    agent, _ = _make_agent(
+        tmp_path,
+        [_tool_turn(_call("write")), _FOLLOWUP],
+        registry=registry,
+        config=AgentConfig(tool_timeout_seconds=0.02),
+        interactive_permissions=True,
+    )
+    async with aclosing(agent.run("question")) as stream:
+        async for event in stream:
+            if event.type == "permission_request":
+                await asyncio.sleep(0.05)
+                clock_offset = 60
+                assert agent.respond_permission(event.request_id, "allow_once")
+                assert not agent.respond_permission(event.request_id, "deny")
+                break
+        else:
+            pytest.fail("No approval request received")
+        result = await anext(stream)
+        assert result.type == "tool_result"
+        assert (result.content, result.is_error) == ("ran", False)
+        assert result.duration_ms < 60_000
+        assert [event async for event in stream][-1].finish_reason == "completed"
+
+
+async def test_headless_ask_with_invalid_rule_store_fails_as_tool_error(tmp_path):
+    root = tmp_path / ".treejcode"
+    root.mkdir()
+    (root / "permissions.json").write_text("[invalid")
+    agent, _ = _make_agent(
+        tmp_path,
+        [_tool_turn(_call("read", "ReadFile", path="anything")), _FOLLOWUP],
+        registry=setup_default_tools(ToolRegistry()),
+        security_config=SecurityConfig(sandbox_mode="off", global_config_dir=tmp_path / "global"),
+    )
+    events = await _run(agent)
+    (result,) = [event for event in events if event.type == "tool_result"]
+    assert result.is_error and "Invalid permissions file" in result.content
+    assert events[-1].finish_reason == "completed"
+
+
+async def test_sandbox_startup_error_blocks_bash_and_mode_switch_can_recover(tmp_path):
+    from treejcode.security.os_sandbox import OsSandbox
+
+    async def fail(argv):
+        return False
+
+    security = SecurityConfig(
+        sandbox_mode="enabled", sandbox_explicit=True, global_config_dir=tmp_path / "global"
+    )
+    agent, _ = _make_agent(
+        tmp_path,
+        [_tool_turn(_call("bash", "Bash", command="pwd")), _FOLLOWUP],
+        registry=setup_default_tools(ToolRegistry()),
+        config=AgentConfig(mode="bypassPermissions"),
+        security_config=security,
+        sandbox=OsSandbox(security, probe_runner=fail),
+    )
+    events = await _run(agent)
+    (result,) = [event for event in events if event.type == "tool_result"]
+    assert result.is_error and "/sandbox off" in result.content
+    assert events[-1].finish_reason == "completed"
+    assert (await agent.set_sandbox_mode("off")).effective_mode == "off"
+    assert [agent.toggle_mode() for _ in range(4)] == ["default", "acceptEdits", "plan", "default"]
+
+
+async def test_probed_auto_mode_wraps_bash_even_with_plain_default_registry(tmp_path, monkeypatch):
+    from treejcode.core import EnvironmentContext
+    from treejcode.security.os_sandbox import OsSandbox
+
+    monkeypatch.setattr("sys.platform", "linux")
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/bwrap" if name == "bwrap" else None)
+
+    async def probe(argv):
+        return True
+
+    async def wrap(*argv, **params):
+        assert argv[0] == "/usr/bin/bwrap"
+        assert argv[-3:] == ("/bin/sh", "-c", "pwd")
+        stdout = asyncio.StreamReader()
+        stdout.feed_data(b"sandboxed")
+        stdout.feed_eof()
+        stderr = asyncio.StreamReader()
+        stderr.feed_eof()
+
+        class Process:
+            async def wait(self):
+                return 0
+
+        process = Process()
+        process.stdout, process.stderr = stdout, stderr
+        return process
+
+    monkeypatch.setattr("asyncio.create_subprocess_exec", wrap)
+    security = SecurityConfig(global_config_dir=tmp_path / "global", sandbox_seccomp=False)
+    agent, _ = _make_agent(
+        tmp_path,
+        [_tool_turn(_call("bash", "Bash", command="pwd")), _FOLLOWUP],
+        registry=setup_default_tools(ToolRegistry()),
+        security_config=security,
+        sandbox=OsSandbox(security, probe_runner=probe),
+        environment=EnvironmentContext(tmp_path, "OfflineOS", "2026-12-11"),
+    )
+    events = await _run(agent)
+    (result,) = [event for event in events if event.type == "tool_result"]
+    assert not result.is_error and result.content == "sandboxed"
+    assert agent.sandbox_status.effective_mode == "auto_allow"

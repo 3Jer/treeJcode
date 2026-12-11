@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import aclosing
+from dataclasses import asdict, replace
+from functools import partial
 from typing import Any
 
 from treejcode.config import AgentConfig, AgentMode
@@ -14,12 +16,12 @@ from treejcode.core.events import (
     AgentEvent,
     FinishReason,
     LoopCompleteEvent,
+    PermissionRequestEvent,
     TextDeltaAgentEvent,
     ThinkingDeltaAgentEvent,
     TurnCompleteEvent,
     UsageAgentEvent,
 )
-from treejcode.core.plan_mode import PlanModeMiddleware
 from treejcode.core.prompt import (
     AssembledPrompt,
     EnvironmentContext,
@@ -29,7 +31,12 @@ from treejcode.core.prompt import (
     ReminderProvider,
     collect_environment,
 )
-from treejcode.core.scheduler import execute_tool_batches, partition_tool_calls
+from treejcode.core.scheduler import (
+    TimedExecution,
+    ToolEventQueue,
+    execute_tool_batches,
+    partition_tool_calls,
+)
 from treejcode.core.state import TurnDecision, classify_turn, is_max_tokens_stop
 from treejcode.llm.base import (
     ErrorEvent,
@@ -40,6 +47,19 @@ from treejcode.llm.base import (
     ThinkingDeltaEvent,
     UsageEvent,
 )
+from treejcode.security.engine import PermissionEngine
+from treejcode.security.middleware import PermissionMiddleware
+from treejcode.security.models import (
+    CYCLE_PERMISSION_MODES,
+    ApprovalChoice,
+    ApprovalHandler,
+    PermissionRequest,
+    SandboxMode,
+    SandboxStatus,
+    SecurityConfig,
+)
+from treejcode.security.os_sandbox import OsSandbox
+from treejcode.security.rules import PermissionConfigError, RuleStore
 from treejcode.session.manager import ConversationManager, StreamTurnAccumulator
 from treejcode.session.models import (
     Message,
@@ -50,6 +70,7 @@ from treejcode.session.models import (
     ToolUseBlock,
 )
 from treejcode.tools import Tool, ToolContext, ToolRegistry, ToolResult
+from treejcode.tools.builtins.bash import BashTool
 
 type _StreamItem = StreamEvent | Exception | asyncio.CancelledError | None
 
@@ -58,6 +79,39 @@ class _ResponseError(RuntimeError):
     def __init__(self, event: ErrorEvent) -> None:
         super().__init__(event.message)
         self.status_code = event.status_code
+
+
+class _EventApprovalHandler:
+    def __init__(
+        self,
+        pending: dict[str, asyncio.Future[ApprovalChoice]],
+        events: ToolEventQueue,
+        iteration: int,
+        cancellation: Cancellation,
+    ) -> None:
+        self._pending = pending
+        self._events = events
+        self._iteration = iteration
+        self._cancellation = cancellation
+
+    async def request_approval(self, request: PermissionRequest) -> ApprovalChoice:
+        self._cancellation.check()
+        future = asyncio.get_running_loop().create_future()
+        self._pending[request.request_id] = future
+        try:
+            self._events.put_nowait(
+                PermissionRequestEvent(**asdict(request), iteration=self._iteration)
+            )
+            choice = await future
+            self._cancellation.check()
+            return choice
+        except asyncio.CancelledError:
+            if not asyncio.current_task().cancelling():
+                # The agent closed while this task was waiting on its approval.
+                raise RunCancelled from None
+            raise
+        finally:
+            self._pending.pop(request.request_id, None)
 
 
 class AgentLoop:
@@ -74,6 +128,10 @@ class AgentLoop:
         environment: EnvironmentContext | None = None,
         prompt_pipeline: PromptPipeline | None = None,
         reminder_providers: Sequence[ReminderProvider] | None = None,
+        security_config: SecurityConfig | None = None,
+        approval_handler: ApprovalHandler | None = None,
+        sandbox: OsSandbox | None = None,
+        interactive_permissions: bool = False,
     ) -> None:
         self._client = client
         self._conversation = conversation
@@ -90,9 +148,18 @@ class AgentLoop:
         elif base_system_prompt is not None or reminder_providers is not None:
             raise ValueError("prompt_pipeline cannot be combined with a base prompt or reminders.")
         self._prompt_pipeline = prompt_pipeline
-        self._plan_mode = PlanModeMiddleware(
-            get_mode=lambda: self.mode, plan_file=self._config.plan_file
+        self._security_config = (
+            security_config
+            if security_config is not None
+            else sandbox.config
+            if sandbox is not None
+            else SecurityConfig()
         )
+        self._sandbox = sandbox if sandbox is not None else OsSandbox(self._security_config)
+        self._permissions: PermissionMiddleware | None = None
+        self._approval_handler = approval_handler
+        self._interactive_permissions = interactive_permissions
+        self._pending_permissions: dict[str, asyncio.Future[ApprovalChoice]] = {}
         self._running = False
 
     @property
@@ -125,10 +192,37 @@ class AgentLoop:
         self._config.mode = mode
 
     def toggle_mode(self) -> AgentMode:
-        self.set_mode("default" if self.mode == "plan" else "plan")
+        modes = CYCLE_PERMISSION_MODES
+        index = modes.index(self.mode) if self.mode in modes else -1
+        self.set_mode(modes[(index + 1) % len(modes)])
         return self.mode
 
+    @property
+    def sandbox_status(self) -> SandboxStatus:
+        return self._sandbox.status
+
+    async def init_sandbox(self) -> SandboxStatus:
+        return await self._sandbox.initialize()
+
+    async def set_sandbox_mode(self, mode: SandboxMode) -> SandboxStatus:
+        if self._running:
+            raise RuntimeError("Cannot change sandbox mode while AgentLoop is running.")
+        return await self._sandbox.set_mode(mode)
+
+    def respond_permission(self, request_id: str, choice: ApprovalChoice) -> bool:
+        pending = self._pending_permissions.get(request_id)
+        if (
+            pending is None
+            or pending.done()
+            or choice not in ("allow_once", "deny", "allow_always")
+        ):
+            return False
+        pending.set_result(choice)
+        return True
+
     async def aclose(self) -> None:
+        for pending in self._pending_permissions.values():
+            pending.cancel()
         await self._client.aclose()
 
     async def run(
@@ -151,6 +245,7 @@ class AgentLoop:
             final_text = ""
             try:
                 async with Cancellation(cancel_event) as cancellation:
+                    await cancellation.wait(self.init_sandbox())
                     for next_iteration in range(1, self._config.max_iterations + 1):
                         cancellation.check()
                         iteration = next_iteration
@@ -200,14 +295,24 @@ class AgentLoop:
                             break
 
                         batches = partition_tool_calls(tool_uses, self._registry)
+                        policy_error = await cancellation.wait(self._load_permissions())
+                        tool_queue: ToolEventQueue = asyncio.Queue()
+                        handler = None
+                        if self._interactive_permissions and self._approval_handler is None:
+                            handler = _EventApprovalHandler(
+                                self._pending_permissions, tool_queue, iteration, cancellation
+                            )
                         async with aclosing(
                             execute_tool_batches(
                                 batches,
-                                execute=self._execute_tool,
                                 config=self._config,
                                 cancellation=cancellation,
                                 iteration=iteration,
                                 results=results,
+                                authorize=partial(
+                                    self._authorize_tool, handler=handler, policy_error=policy_error
+                                ),
+                                events=tool_queue,
                             )
                         ) as tool_events:
                             async for event in tool_events:
@@ -339,15 +444,63 @@ class AgentLoop:
         else:
             events.put_nowait(event)
 
-    async def _execute_tool(self, call: ToolUseBlock) -> ToolResult:
+    async def _load_permissions(self) -> str | None:
+        if self._permissions is None:
+            try:
+                store = await asyncio.to_thread(
+                    RuleStore, self._tool_context.cwd, self._security_config
+                )
+            except (PermissionConfigError, ValueError, OSError) as exc:
+                return str(exc)
+            self._permissions = PermissionMiddleware(
+                PermissionEngine(store, plan_file=self._config.plan_file),
+                get_mode=lambda: self.mode,
+                sandbox_auto_allow=lambda: self.sandbox_status.effective_mode == "auto_allow",
+                approval_handler=self._approval_handler,
+            )
+        return None
+
+    async def _authorize_tool(
+        self,
+        call: ToolUseBlock,
+        execute: TimedExecution,
+        *,
+        handler: ApprovalHandler | None,
+        policy_error: str | None,
+    ) -> ToolResult:
+        if error := self._registry.validate_call(call.name, call.input):
+            return error
+        if policy_error is not None:
+            return ToolResult(content=f"Permission denied: {policy_error}", is_error=True)
         tool = self._registry.get(call.name)
-        if tool is None or not self._registry.is_enabled(call.name):
-            return await self._registry.execute(call.name, call.input, self._tool_context)
-        return await self._plan_mode(tool, call.input, self._tool_context, self._execute_registered)
+        assert tool is not None and self._permissions is not None
+        if call.name == "Bash" and self._sandbox.requires_wrapper:
+            if reason := self._sandbox.unavailable_reason:
+                return ToolResult(content=reason, is_error=True)
+            if not isinstance(tool, BashTool):
+                return ToolResult(
+                    content="Bash cannot run without the active OS sandbox.", is_error=True
+                )
+
+        async def approved(
+            approved_tool: Tool, params: dict[str, Any], context: ToolContext
+        ) -> ToolResult:
+            return await execute(partial(self._execute_registered, approved_tool, params, context))
+
+        return await self._permissions(
+            tool,
+            call.input,
+            self._tool_context,
+            approved,
+            tool_use_id=call.id,
+            approval_handler=handler,
+        )
 
     async def _execute_registered(
         self, tool: Tool, params: dict[str, Any], context: ToolContext
     ) -> ToolResult:
+        if tool.name == "Bash" and self._sandbox.requires_wrapper:
+            context = replace(context, command_wrapper=self._sandbox)
         return await self._registry.execute(tool.name, params, context)
 
     def _recover_stream(

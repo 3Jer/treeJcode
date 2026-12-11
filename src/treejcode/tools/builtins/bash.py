@@ -8,7 +8,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from treejcode.tools.base import BaseTool, ToolContext, ToolResult
+from treejcode.tools.base import BaseTool, CommandWrapper, PreparedCommand, ToolContext, ToolResult
 
 _OUTPUT_LIMIT = 30_000
 _TRUNCATION_NOTICE = "[Output truncated. Showing the tail.]\n"
@@ -17,11 +17,27 @@ _PIPE_DRAIN_SECONDS = 0.25
 type _Capture = tuple[tuple[str, bool], tuple[str, bool], int]
 
 
-def create_bash(default_timeout_ms: int = 120_000) -> BaseTool:
-    async def execute(params: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        return await _run(params["command"], ctx.cwd, params.get("timeout_ms", default_timeout_ms))
+class BashTool(BaseTool):
+    """A shell tool that honors the command wrapper supplied by its caller."""
 
-    return BaseTool(
+
+def create_bash(
+    default_timeout_ms: int = 120_000, *, command_wrapper: CommandWrapper | None = None
+) -> BashTool:
+    async def execute(params: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        command = params["command"]
+        wrapper = ctx.command_wrapper if ctx.command_wrapper is not None else command_wrapper
+        try:
+            prepared = (
+                await wrapper.prepare(command, ctx.cwd)
+                if wrapper is not None
+                else PreparedCommand(shell_command=command)
+            )
+        except (OSError, RuntimeError) as exc:
+            return ToolResult(content=str(exc), is_error=True)
+        return await _run(prepared, ctx.cwd, params.get("timeout_ms", default_timeout_ms))
+
+    return BashTool(
         name="Bash",
         description=(
             "Run a shell command in a fresh isolated subprocess rooted at the workspace directory. "
@@ -53,16 +69,33 @@ def create_bash(default_timeout_ms: int = 120_000) -> BaseTool:
     )
 
 
-async def _run(command: str, cwd: Path, timeout_ms: int) -> ToolResult:
-    spawn = asyncio.create_task(
-        asyncio.create_subprocess_shell(
-            command,
+async def _spawn(prepared: PreparedCommand, cwd: Path) -> asyncio.subprocess.Process:
+    cwd = prepared.cwd if prepared.cwd is not None else cwd
+    try:
+        if prepared.argv is not None:
+            return await asyncio.create_subprocess_exec(
+                *prepared.argv,
+                cwd=cwd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+                pass_fds=prepared.pass_fds,
+            )
+        assert prepared.shell_command is not None
+        return await asyncio.create_subprocess_shell(
+            prepared.shell_command,
             cwd=cwd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             start_new_session=True,
         )
-    )
+    finally:
+        if prepared.cleanup is not None:
+            prepared.cleanup()
+
+
+async def _run(prepared: PreparedCommand, cwd: Path, timeout_ms: int) -> ToolResult:
+    spawn = asyncio.create_task(_spawn(prepared, cwd))
     try:
         process = await asyncio.shield(spawn)
     except asyncio.CancelledError:

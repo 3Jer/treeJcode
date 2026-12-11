@@ -2,6 +2,7 @@
 
 from treejcode.tools.base import (
     BaseTool,
+    CommandWrapper,
     Tool,
     ToolCategory,
     ToolContext,
@@ -38,11 +39,14 @@ def setup_default_tools(
     allow_write: bool = True,
     allow_bash: bool = True,
     bash_timeout_ms: int = 120_000,
+    bash_command_wrapper: CommandWrapper | None = None,
 ) -> ToolRegistry:
     registry.register(create_read_file())
     registry.register(create_write_file(), enabled=allow_write)
     registry.register(create_edit_file(), enabled=allow_write)
-    registry.register(create_bash(bash_timeout_ms), enabled=allow_bash)
+    registry.register(
+        create_bash(bash_timeout_ms, command_wrapper=bash_command_wrapper), enabled=allow_bash
+    )
     registry.register(create_glob())
     registry.register(create_grep())
     return registry

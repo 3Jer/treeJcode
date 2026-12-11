@@ -11,9 +11,24 @@ from pydantic import BaseModel, Field
 type ToolCategory = Literal["read", "write", "command"]
 
 
+@dataclass(slots=True)
+class PreparedCommand:
+    argv: tuple[str, ...] | None = None
+    shell_command: str | None = None
+    cwd: Path | None = None
+    pass_fds: tuple[int, ...] = ()
+    cleanup: Callable[[], None] | None = None
+
+
+class CommandWrapper(Protocol):
+    async def prepare(self, command: str, cwd: Path) -> PreparedCommand: ...
+
+
 @dataclass(frozen=True, slots=True)
 class ToolContext:
     cwd: Path
+    command_wrapper: CommandWrapper | None = None
+    search_root: Path | None = None
 
 
 class ToolResult(BaseModel):

@@ -1,12 +1,14 @@
 """Find files by shell-style path patterns."""
 
 import asyncio
+import os
 import stat
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 from treejcode.tools.base import BaseTool, ToolContext, ToolResult
-from treejcode.tools.builtins._fs import IGNORED_DIRS, resolve_path
+from treejcode.tools.builtins._fs import IGNORED_DIRS, resolve_path, search_target
 
 _LIMIT = 200
 
@@ -38,11 +40,12 @@ def create_glob() -> BaseTool:
 
 async def _execute(params: dict[str, Any], ctx: ToolContext) -> ToolResult:
     base = resolve_path(params.get("path", "."), ctx)
-    return await asyncio.to_thread(_glob, base, params["pattern"])
+    return await asyncio.to_thread(_glob, base, params["pattern"], ctx.search_root)
 
 
-def _glob(base: Path, pattern: str) -> ToolResult:
-    if not base.is_dir():
+def _glob(base: Path, pattern: str, root: Path | None) -> ToolResult:
+    target = search_target(base, root)
+    if target is None or not target.is_dir():
         return ToolResult(
             content=f"Search path {base} is not an existing directory.", is_error=True
         )
@@ -54,12 +57,27 @@ def _glob(base: Path, pattern: str) -> ToolResult:
         file_pattern += "/*"
     else:
         file_pattern = pattern
-    for path in base.glob(file_pattern):
+    parts = Path(file_pattern).parts
+    if root is not None and (Path(file_pattern).is_absolute() or ".." in parts):
+        return ToolResult(
+            content="Glob pattern must stay within its search path. Set path to change the root.",
+            is_error=True,
+        )
+    if root is None:
+        paths = base.glob(file_pattern)
+    elif file_pattern.endswith("/"):
+        paths = iter(())
+    else:
+        paths = _scoped_glob(base, parts, root)
+    for path in paths:
         relative = path.relative_to(base)
         if IGNORED_DIRS.intersection(relative.parts[:-1]):
             continue
         try:
-            info = path.stat()
+            resolved = search_target(path, root)
+            if resolved is None:
+                continue
+            info = resolved.stat()
         except FileNotFoundError:
             continue
         if stat.S_ISREG(info.st_mode):
@@ -75,3 +93,22 @@ def _glob(base: Path, pattern: str) -> ToolResult:
         content="\n".join(lines) if lines else f"No files matched pattern '{pattern}'.",
         metadata={"total_matches": total, "returned": len(returned), "truncated": total > _LIMIT},
     )
+
+
+def _scoped_glob(base: Path, parts: tuple[str, ...], root: Path) -> Iterator[Path]:
+    if not parts:
+        yield base
+        return
+    target = search_target(base, root)
+    if target is None or not target.is_dir():
+        return
+    part, *rest = parts
+    remaining = tuple(rest)
+    if part == "**":
+        for directory, dirs, _ in os.walk(base):
+            dirs[:] = [name for name in dirs if name not in IGNORED_DIRS]
+            yield from _scoped_glob(Path(directory), remaining, root)
+    else:
+        for entry in base.glob(part):
+            if entry.name not in IGNORED_DIRS or not remaining:
+                yield from _scoped_glob(entry, remaining, root)

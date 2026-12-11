@@ -8,6 +8,8 @@ from typing import Literal, Self
 from dotenv.main import DotEnv
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from treejcode.security.models import PermissionMode, SecurityConfig
+
 _PROVIDER_MODELS = {"anthropic": "claude-sonnet-4-6", "openai": "gpt-4o"}
 _ENV_FIELDS = {
     "provider": "TREEJCODE_PROVIDER",
@@ -26,7 +28,15 @@ _AGENT_ENV_FIELDS = {
     "max_iterations": "TREEJCODE_MAX_ITERATIONS",
     "max_tool_concurrency": "TREEJCODE_MAX_TOOL_CONCURRENCY",
     "plan_file": "TREEJCODE_PLAN_FILE",
+    "mode": "TREEJCODE_PERMISSION_MODE",
     "tool_timeout_seconds": "TREEJCODE_TOOL_TIMEOUT",
+}
+
+_SECURITY_ENV_FIELDS = {
+    "sandbox_mode": "TREEJCODE_SANDBOX_MODE",
+    "sandbox_allow_network": "TREEJCODE_SANDBOX_ALLOW_NETWORK",
+    "sandbox_seccomp": "TREEJCODE_SANDBOX_SECCOMP",
+    "global_config_dir": "TREEJCODE_GLOBAL_CONFIG_DIR",
 }
 
 
@@ -67,7 +77,7 @@ class LLMConfig(BaseModel):
         return self
 
 
-type AgentMode = Literal["default", "plan"]
+type AgentMode = PermissionMode
 
 
 class AgentConfig(BaseModel):
@@ -90,6 +100,7 @@ class AgentConfig(BaseModel):
 class AppConfig(BaseModel):
     llm: LLMConfig
     agent: AgentConfig = Field(default_factory=AgentConfig)
+    security: SecurityConfig = Field(default_factory=SecurityConfig)
 
     @classmethod
     def from_env(cls) -> Self:
@@ -106,7 +117,21 @@ class AppConfig(BaseModel):
         agent_values = {
             field: settings[key] for field, key in _AGENT_ENV_FIELDS.items() if key in settings
         }
+        security_values = {
+            field: settings[key] for field, key in _SECURITY_ENV_FIELDS.items() if key in settings
+        }
         return cls(
             llm=LLMConfig.model_validate(values),
             agent=AgentConfig.model_validate(agent_values),
+            security=SecurityConfig.model_validate(
+                {
+                    **security_values,
+                    "sandbox_explicit": "sandbox_mode" in security_values,
+                    "extra_allowed_roots": tuple(
+                        root
+                        for root in settings.get("TREEJCODE_ALLOWED_ROOTS", "").split(os.pathsep)
+                        if root
+                    ),
+                }
+            ),
         )

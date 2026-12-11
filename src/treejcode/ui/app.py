@@ -14,18 +14,22 @@ from treejcode.core import (
     AgentEvent,
     AgentLoop,
     LoopCompleteEvent,
+    PermissionRequestEvent,
     TextDeltaAgentEvent,
     ThinkingDeltaAgentEvent,
     ToolResultEvent,
     ToolUseStartEvent,
     UsageAgentEvent,
 )
+from treejcode.security.models import SandboxMode
 from treejcode.session.models import Message, TextBlock, ThinkingBlock, TokenUsage
 from treejcode.ui.widgets import (
+    SANDBOX_LABELS,
     ChatInput,
     ChatState,
     ConversationView,
     MessageView,
+    PermissionPromptView,
     StatusBar,
     ToolCallView,
 )
@@ -42,6 +46,7 @@ class _Reply:
     blocks: list[TextBlock | ThinkingBlock] = field(default_factory=list)
     tools: dict[str, ToolCallView] = field(default_factory=dict)
     error_shown: bool = False
+    prompt: PermissionPromptView | None = None
 
 
 class TreeJCodeApp(App[None]):
@@ -75,6 +80,13 @@ class TreeJCodeApp(App[None]):
         border: round $accent;
         background: $surface;
     }
+    PermissionPromptView {
+        height: auto;
+        max-height: 12;
+        border: round $warning;
+        padding: 0 1;
+        background: $surface;
+    }
     StatusBar {
         dock: bottom;
         height: auto;
@@ -106,14 +118,23 @@ class TreeJCodeApp(App[None]):
             self.agent.model_name,
             self.agent.conversation.total_usage,
             mode=self.agent.mode,
+            sandbox=self.agent.sandbox_status.effective_mode,
         )
 
-    def on_mount(self) -> None:
+    async def on_mount(self) -> None:
+        status = await self.agent.init_sandbox()
+        if status.fallback_reason is not None:
+            self._show_notice(status.fallback_reason, style="dim")
+        self._update_status(self.agent.conversation.total_usage, "Idle")
         self.query_one(ChatInput).focus()
         self.query_one(ConversationView).follow_latest()
 
-    def on_chat_input_submitted(self, event: ChatInput.Submitted) -> None:
+    async def on_chat_input_submitted(self, event: ChatInput.Submitted) -> None:
         if self._reply is not None or self._shutting_down:
+            return
+        words = event.text.split(maxsplit=1)
+        if words and words[0] == "/sandbox":
+            await self._sandbox_command(words[1].strip() if len(words) > 1 else "status")
             return
         self.query_one(ChatInput).read_only = True
         user = Message.user_text(event.text)
@@ -136,6 +157,7 @@ class TreeJCodeApp(App[None]):
         finally:
             self._reply = None
             if not self._shutting_down:
+                self._dismiss_permission(reply)
                 self.query_one(ChatInput).read_only = False
                 self._update_status(reply.usage, "Idle")
 
@@ -155,6 +177,12 @@ class TreeJCodeApp(App[None]):
                 view = reply.tools.pop(event.tool_use_id)
                 view.set_result(event.content, event.is_error, event.duration_ms)
                 self.query_one(ConversationView).follow_latest()
+            case PermissionRequestEvent():
+                if not reply.cancel_event.is_set():
+                    prompt = PermissionPromptView(event)
+                    reply.prompt = prompt
+                    self.mount(prompt, before=self.query_one(ChatInput))
+                    prompt.focus()
             case UsageAgentEvent():
                 if event.iteration > reply.iteration:
                     self._start_iteration(reply, event.iteration)
@@ -175,7 +203,46 @@ class TreeJCodeApp(App[None]):
                     self._stop_tool_views(reply, notice)
                     if not reply.error_shown:
                         self._show_notice(notice)
-        self._update_status(reply.usage, reply.state)
+        self._update_status(
+            reply.usage, "Waiting for approval..." if reply.prompt is not None else reply.state
+        )
+
+    def on_permission_prompt_view_decided(self, event: PermissionPromptView.Decided) -> None:
+        reply = self._reply
+        if reply is not None and reply.prompt is event.prompt:
+            self.agent.respond_permission(event.prompt.request.request_id, event.choice)
+            self._dismiss_permission(reply)
+            self._update_status(reply.usage, reply.state)
+
+    def _dismiss_permission(self, reply: _Reply) -> None:
+        if reply.prompt is not None:
+            reply.prompt.remove()
+            reply.prompt = None
+            self.query_one(ChatInput).focus()
+
+    async def _sandbox_command(self, argument: str) -> None:
+        modes: dict[str, SandboxMode] = {"auto": "auto_allow", "on": "enabled", "off": "off"}
+        if argument == "status":
+            status = self.agent.sandbox_status
+            bwrap = "available" if status.bwrap_available else "unavailable"
+            seccomp = "active" if status.seccomp_active else "inactive"
+            network = "allowed" if status.network_allowed else "blocked"
+            self._show_notice(
+                f"Sandbox configured: {status.configured_mode}, "
+                f"effective: {status.effective_mode}, bwrap: {bwrap}, "
+                f"seccomp: {seccomp}, network: {network}.",
+                style="dim",
+            )
+        elif argument in modes:
+            try:
+                status = await self.agent.set_sandbox_mode(modes[argument])
+            except RuntimeError as exc:
+                self._show_notice(str(exc))
+            else:
+                self._show_notice(f"Sandbox: {SANDBOX_LABELS[status.effective_mode]}.", style="dim")
+        else:
+            self._show_notice("/sandbox [auto|on|off|status]", style="dim")
+        self._update_status(self.agent.conversation.total_usage, "Idle")
 
     def _show_delta(
         self, event: TextDeltaAgentEvent | ThinkingDeltaAgentEvent, reply: _Reply
@@ -212,9 +279,9 @@ class TreeJCodeApp(App[None]):
         transcript.mount(view)
         transcript.follow_latest()
 
-    def _show_notice(self, notice: str) -> None:
+    def _show_notice(self, notice: str, *, style: str | None = None) -> None:
         view = MessageView("assistant")
-        view.set_content((), notice)
+        view.set_content((), notice, notice_style=style)
         self._mount_in_transcript(view)
 
     def _stop_tool_views(self, reply: _Reply, notice: str) -> None:
@@ -223,11 +290,14 @@ class TreeJCodeApp(App[None]):
         reply.tools.clear()
 
     def _update_status(self, usage: TokenUsage, state: ChatState) -> None:
-        self.query_one(StatusBar).set_status(usage, state, mode=self.agent.mode)
+        self.query_one(StatusBar).set_status(
+            usage, state, mode=self.agent.mode, sandbox=self.agent.sandbox_status.effective_mode
+        )
 
     def action_cancel_turn(self) -> None:
         if self._reply is not None:
             self._reply.cancel_event.set()
+            self._dismiss_permission(self._reply)
 
     def action_toggle_mode(self) -> None:
         if self._reply is None and not self.agent.is_running and not self._shutting_down:

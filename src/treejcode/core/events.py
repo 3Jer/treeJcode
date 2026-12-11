@@ -39,6 +39,20 @@ class ToolResultEvent(BaseModel):
     iteration: int
 
 
+class PermissionRequestEvent(BaseModel):
+    type: Literal["permission_request"] = "permission_request"
+    request_id: str
+    tool_use_id: str
+    tool_name: str
+    params: dict[str, Any]
+    summary: str
+    reason: str
+    layer: str
+    suggested_rule: str | None = None
+    out_of_sandbox: bool = False
+    iteration: int
+
+
 class UsageAgentEvent(BaseModel):
     type: Literal["usage"] = "usage"
     turn_usage: TokenUsage
@@ -74,6 +88,7 @@ type AgentEvent = (
     | TextDeltaAgentEvent
     | ToolUseStartEvent
     | ToolResultEvent
+    | PermissionRequestEvent
     | UsageAgentEvent
     | TurnCompleteEvent
     | AgentErrorEvent

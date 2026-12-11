@@ -6,6 +6,7 @@ import httpx
 from treejcode.config import LLMConfig
 from treejcode.core import AgentLoop
 from treejcode.llm.base import create_llm_client
+from treejcode.security.models import SecurityConfig
 from treejcode.session.manager import ConversationManager
 from treejcode.session.models import ThinkingBlock
 from treejcode.tools import ToolContext, ToolRegistry
@@ -34,7 +35,13 @@ async def test_anthropic_followup_serializes_interrupted_thinking_history(tmp_pa
         config, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
     )
     conversation = ConversationManager()
-    agent = AgentLoop(client, conversation, ToolRegistry(), ToolContext(cwd=tmp_path))
+    agent = AgentLoop(
+        client,
+        conversation,
+        ToolRegistry(),
+        ToolContext(cwd=tmp_path),
+        security_config=SecurityConfig(sandbox_mode="off", global_config_dir=tmp_path / "global"),
+    )
     cancel = asyncio.Event()
     try:
         async for event in agent.run("Think about this", cancel_event=cancel):

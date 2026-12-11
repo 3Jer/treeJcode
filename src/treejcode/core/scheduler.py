@@ -5,14 +5,18 @@ import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
+from functools import partial
 
 from treejcode.config import AgentConfig
 from treejcode.core._cancellation import Cancellation, join_tasks
-from treejcode.core.events import ToolResultEvent, ToolUseStartEvent
+from treejcode.core.events import PermissionRequestEvent, ToolResultEvent, ToolUseStartEvent
 from treejcode.session.models import ToolResultBlock, ToolUseBlock
 from treejcode.tools import ToolRegistry, ToolResult
 
 type ToolExecutor = Callable[[ToolUseBlock], Awaitable[ToolResult]]
+type TimedExecution = Callable[[Callable[[], Awaitable[ToolResult]]], Awaitable[ToolResult]]
+type ToolAuthorizer = Callable[[ToolUseBlock, TimedExecution], Awaitable[ToolResult]]
+type ToolEventQueue = asyncio.Queue[PermissionRequestEvent | asyncio.Task[ToolResultEvent]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,30 +47,43 @@ def partition_tool_calls(
 async def execute_tool_batches(
     batches: Sequence[ToolBatch],
     *,
-    execute: ToolExecutor,
+    execute: ToolExecutor | None = None,
     config: AgentConfig,
     cancellation: Cancellation,
     iteration: int,
     results: dict[str, ToolResultBlock],
-) -> AsyncGenerator[ToolUseStartEvent | ToolResultEvent, None]:
+    authorize: ToolAuthorizer | None = None,
+    events: ToolEventQueue | None = None,
+) -> AsyncGenerator[ToolUseStartEvent | ToolResultEvent | PermissionRequestEvent, None]:
     """Emit completions as they arrive and record them before delivery to the consumer."""
     semaphore = asyncio.Semaphore(config.max_tool_concurrency)
+    completed: ToolEventQueue = events if events is not None else asyncio.Queue()
 
     async def run_tool(call: ToolUseBlock) -> ToolResultEvent:
-        start = time.monotonic()
-        timeout = config.tool_timeout_seconds
-        try:
-            if timeout is None:
-                result = await execute(call)
-            else:
-                result = await asyncio.wait_for(execute(call), timeout=timeout)
-        except TimeoutError:
-            if timeout is None:
-                raise
-            result = ToolResult(
-                content=f"Tool '{call.name}' timed out after {timeout:g}s.", is_error=True
-            )
-        duration = max(0, int((time.monotonic() - start) * 1000))
+        duration = 0
+
+        async def execute_timed(work: Callable[[], Awaitable[ToolResult]]) -> ToolResult:
+            nonlocal duration
+            start = time.monotonic()
+            timeout = config.tool_timeout_seconds
+            try:
+                if timeout is None:
+                    return await work()
+                return await asyncio.wait_for(work(), timeout=timeout)
+            except TimeoutError:
+                if timeout is None:
+                    raise
+                return ToolResult(
+                    content=f"Tool '{call.name}' timed out after {timeout:g}s.", is_error=True
+                )
+            finally:
+                duration = max(0, int((time.monotonic() - start) * 1000))
+
+        if authorize is not None:
+            result = await authorize(call, execute_timed)
+        else:
+            assert execute is not None
+            result = await execute_timed(partial(execute, call))
         results[call.id] = ToolResultBlock(
             tool_use_id=call.id, content=result.content, is_error=result.is_error
         )
@@ -91,19 +108,20 @@ async def execute_tool_batches(
                 tool_use_id=call.id, name=call.name, input=deepcopy(call.input), iteration=iteration
             )
         cancellation.check()
-        if not batch.concurrent:
-            yield await cancellation.wait(run_tool(batch.calls[0]))
-            continue
-
-        completed: asyncio.Queue[asyncio.Task[ToolResultEvent]] = asyncio.Queue()
-        tasks = [asyncio.create_task(run_concurrent(call)) for call in batch.calls]
+        run = run_concurrent if batch.concurrent else run_tool
+        tasks = [asyncio.create_task(run(call)) for call in batch.calls]
         for task in tasks:
             task.add_done_callback(completed.put_nowait)
         with cancellation.cancel_tasks_on_request(tasks):
             try:
-                for _ in tasks:
-                    task = await cancellation.wait(completed.get())
-                    yield task.result()
+                remaining = len(tasks)
+                while remaining:
+                    event = await cancellation.wait(completed.get())
+                    if isinstance(event, PermissionRequestEvent):
+                        yield event
+                    else:
+                        remaining -= 1
+                        yield event.result()
             finally:
                 for task in tasks:
                     if not task.done() and not task.cancelling():

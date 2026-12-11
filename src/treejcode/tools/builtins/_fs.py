@@ -26,6 +26,17 @@ def resolve_path(path: str, ctx: ToolContext) -> Path:
     return ctx.cwd / path
 
 
+def search_target(path: Path, root: Path | None) -> Path | None:
+    """Resolve a search entry within the scope supplied by the caller."""
+    if root is None:
+        return path
+    try:
+        target = path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    return target if target.is_relative_to(root) else None
+
+
 async def run_file_mutation[T, **P](
     mutate: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
 ) -> T:
