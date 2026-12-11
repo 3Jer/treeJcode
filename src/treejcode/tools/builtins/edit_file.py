@@ -18,8 +18,10 @@ def create_edit_file() -> BaseTool:
         name="EditFile",
         description=(
             "Replace exact text in an existing UTF-8 file while preserving its line endings. "
-            "Use WriteFile to create a file or replace it entirely. Read the file with ReadFile "
-            "first to confirm exact text and context. Supply an absolute or workspace-relative "
+            "Prefer EditFile over Bash commands like sed and awk for targeted edits. "
+            "Use WriteFile to create a file or replace it entirely. "
+            "Read the file with ReadFile first to confirm exact text and context. "
+            "Supply an absolute or workspace-relative "
             "path, a non-empty old_string and a different new_string. One match is required unless "
             "replace_all is true, in which case all exact occurrences are replaced."
         ),

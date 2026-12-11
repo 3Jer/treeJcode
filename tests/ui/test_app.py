@@ -109,7 +109,7 @@ async def test_live_thinking_then_reply_and_multiturn_history(tmp_path):
         assert client.requests[1].messages[1].text_content() == "First answer [literal]"
         assert client.requests[1].messages[1].content[0].signature == "signed"
         assert client.requests[1].messages[2].text_content() == "Follow-up question"
-        assert client.requests[1].system_prompt.startswith("System prompt\n\nEnvironment:")
+        assert client.requests[1].system_prompt.startswith("System prompt\n\n## Environment")
     assert client.closed
 
 
@@ -371,7 +371,7 @@ async def test_shift_tab_toggles_mode_only_while_idle(tmp_path):
         await asyncio.Future()
         yield MessageDoneEvent()
 
-    client = FakeLLMClient([reply()])
+    client = FakeLLMClient([reply(), [TextDeltaEvent(delta="Answer"), MessageDoneEvent()]])
     app = TreeJCodeApp(_agent(client, tmp_path))
     async with app.run_test() as pilot:
         assert "Mode: Default" in _status(pilot)
@@ -382,7 +382,9 @@ async def test_shift_tab_toggles_mode_only_while_idle(tmp_path):
         await asyncio.wait_for(waiting.wait(), 2)
         await pilot.press("shift+tab")
         assert app.agent.mode == "plan"
-        assert "Plan Mode" in client.requests[0].system_prompt
+        assert "<system-reminder>\nPlan Mode is active" in (
+            client.requests[0].messages[-1].content[-1].text
+        )
         assert app.query_one(ChatInput).read_only
         await pilot.press("escape")
         await pilot.pause()
@@ -390,6 +392,10 @@ async def test_shift_tab_toggles_mode_only_while_idle(tmp_path):
         await pilot.press("shift+tab")
         assert "Mode: Default" in _status(pilot)
         assert app.agent.mode == "default"
+        await _send(pilot, "Follow up")
+        await pilot.pause()
+        assert client.requests[0].system_prompt == client.requests[1].system_prompt
+        assert client.requests[1].messages[-1] == Message.user_text("Follow up")
 
 
 async def test_escape_interrupts_tool_and_allows_a_followup(tmp_path):

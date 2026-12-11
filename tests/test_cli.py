@@ -35,12 +35,21 @@ def test_root_entrypoint_reports_missing_key_without_traceback(tmp_path):
     assert "Traceback" not in result.stderr
 
 
-def test_main_wires_agent_config_and_default_tools(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    ("system_prompt", "expected_start"),
+    [
+        (" ", "## Role & Instruction Hierarchy"),
+        (" Custom system prompt ", "Custom system prompt\n\n"),
+    ],
+)
+def test_main_wires_agent_config_and_default_tools(
+    monkeypatch, tmp_path, system_prompt, expected_start
+):
     from treejcode import cli
 
     monkeypatch.setenv("TREEJCODE_PROVIDER", "openai")
     monkeypatch.setenv("TREEJCODE_API_KEY", "synthetic-test-key")
-    monkeypatch.setenv("TREEJCODE_SYSTEM_PROMPT", "Custom system prompt")
+    monkeypatch.setenv("TREEJCODE_SYSTEM_PROMPT", system_prompt)
     monkeypatch.setenv("TREEJCODE_MAX_ITERATIONS", "12")
     (tmp_path / "test.txt").write_text("CLI working directory")
     client = FakeLLMClient(
@@ -73,7 +82,8 @@ def test_main_wires_agent_config_and_default_tools(monkeypatch, tmp_path):
         assert not result.is_error
         assert "CLI working directory" in result.content
         request = client.requests[0]
-        assert request.system_prompt.startswith("Custom system prompt\n\nEnvironment:")
+        assert request.system_prompt.startswith(expected_start)
+        assert "\n\n## Environment\n" in request.system_prompt
         assert f"Working directory: {tmp_path}" in request.system_prompt
         assert {schema["name"] for schema in request.tools} == {
             "ReadFile",

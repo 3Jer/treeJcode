@@ -15,7 +15,8 @@ def create_glob() -> BaseTool:
     return BaseTool(
         name="Glob",
         description=(
-            "Find files by relative path pattern. Use Grep for file contents or ReadFile for a "
+            "Find files by relative path pattern. Prefer Glob over Bash commands like find and ls "
+            "for path patterns. Use Grep for file contents or ReadFile for a "
             "known file. The base must be an existing directory; common cache and dependency "
             "directories are skipped. Results are newest-first and capped at 200 files. Set "
             "pattern to a glob such as **/*.py and path to an absolute or workspace-relative "

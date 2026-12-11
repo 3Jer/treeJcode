@@ -485,7 +485,11 @@ async def test_plan_mode_is_local_and_run_rejects_reentrancy_or_mode_change(tmp_
             agent.toggle_mode()
         assert [event async for event in stream][-1].finish_reason == "completed"
 
-    assert "Plan Mode" in client.requests[0].system_prompt
+    first, followup = client.requests
+    assert first.system_prompt == followup.system_prompt
+    assert "Plan Mode is active" not in first.system_prompt
+    assert "<system-reminder>\nPlan Mode is active" in first.messages[-1].content[-1].text
+    assert "<system-reminder>\nPlan Mode is active" in followup.messages[-1].content[-1].text
     assert (tmp_path / "design.md").read_text() == "allowed"
     assert not (tmp_path / "other.md").exists()
     results = _result_blocks(client.requests[1].messages[-1])
@@ -498,6 +502,126 @@ async def test_plan_mode_is_local_and_run_rejects_reentrancy_or_mode_change(tmp_
     )
     assert not result.is_error
     assert agent.toggle_mode() == "default"
+
+
+async def test_prompt_snapshots_environment_and_projects_mode_and_custom_reminders(
+    tmp_path, monkeypatch
+):
+    from treejcode.core import AgentLoop, EnvironmentContext, PromptContext, ReminderItem
+    from treejcode.core import agent_loop as loop_module
+
+    collected = []
+    contexts = []
+
+    async def collect(cwd, *, os_name=None):
+        collected.append((cwd, os_name))
+        return EnvironmentContext(cwd, os_name, "2026-12-11", True, "feature")
+
+    class CustomReminders:
+        def get_reminders(self, context):
+            contexts.append(context)
+            return (
+                ReminderItem("Stable context", "prefix"),
+                ReminderItem(f"Current iteration {context.iteration}"),
+            )
+
+    async def probe(params, context):
+        return ToolResult(content="Probe output")
+
+    monkeypatch.setattr(loop_module, "collect_environment", collect)
+    client = FakeLLMClient([[_DONE], _tool_turn(_call("probe")), _FOLLOWUP, [_DONE]])
+    registry = ToolRegistry()
+    _register(registry, probe)
+    conversation = ConversationManager()
+    agent = AgentLoop(
+        client,
+        conversation,
+        registry,
+        ToolContext(cwd=tmp_path),
+        os_name="OfflineOS",
+        reminder_providers=[CustomReminders()],
+    )
+    assert collected == []
+    assert (await _run(agent, "Default"))[-1].finish_reason == "completed"
+    assert agent.toggle_mode() == "plan"
+    assert (await _run(agent, "Plan"))[-1].finish_reason == "completed"
+    assert agent.toggle_mode() == "default"
+    assert (await _run(agent, "Follow up"))[-1].finish_reason == "completed"
+
+    assert collected == [(tmp_path, "OfflineOS")]
+    assert contexts == [
+        PromptContext(tmp_path, mode, "plan.md", iteration, ("Probe",))
+        for mode, iteration in (("default", 1), ("plan", 1), ("plan", 2), ("default", 1))
+    ]
+    assert len({request.system_prompt for request in client.requests}) == 1
+    assert "Git repository: yes (branch: feature)" in client.requests[0].system_prompt
+    for request, context in zip(client.requests, contexts, strict=True):
+        assert request.messages[0].content[0].text == (
+            "<system-reminder>\nStable context\n</system-reminder>"
+        )
+        assert any(
+            "Plan Mode is active" in message.text_content() for message in request.messages
+        ) is (context.mode == "plan")
+        assert f"Current iteration {context.iteration}" in request.messages[-1].content[-1].text
+    assert client.requests[2].messages[-1].content[0].content == "Probe output"
+    assert all(
+        "<system-reminder>" not in message.text_content() for message in conversation.messages
+    )
+
+
+async def test_cancelling_environment_collection_leaves_it_retryable(tmp_path, monkeypatch):
+    from treejcode.core import EnvironmentContext
+    from treejcode.core import agent_loop as loop_module
+
+    started = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def collect(cwd, *, os_name=None):
+        if not started.is_set():
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                closed.set()
+        return EnvironmentContext(cwd, os_name, "2026-12-11")
+
+    monkeypatch.setattr(loop_module, "collect_environment", collect)
+    agent, client = _make_agent(tmp_path, [_FOLLOWUP])
+    cancelled = asyncio.Event()
+    task = asyncio.create_task(_run(agent, cancel_event=cancelled))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    cancelled.set()
+    events = await asyncio.wait_for(task, timeout=2)
+    assert events[-1].finish_reason == "cancelled"
+    assert closed.is_set()
+    assert agent.conversation.messages == ()
+    assert client.requests == []
+    await _assert_resumable(agent)
+
+
+async def test_explicit_pipeline_and_environment_are_used_directly(tmp_path, monkeypatch):
+    from treejcode.core import AgentLoop, EnvironmentContext, PromptPipeline
+    from treejcode.core import agent_loop as loop_module
+
+    async def unexpected_collection(*args, **kwargs):
+        pytest.fail("An injected environment must not be collected again")
+
+    monkeypatch.setattr(loop_module, "collect_environment", unexpected_collection)
+    client = FakeLLMClient([[_DONE]])
+    args = (client, ConversationManager(), ToolRegistry(), ToolContext(cwd=tmp_path))
+    pipeline = PromptPipeline(base_system_prompt="Injected base")
+    for conflicts in ({"base_system_prompt": ""}, {"reminder_providers": []}):
+        with pytest.raises(ValueError, match="prompt_pipeline"):
+            AgentLoop(*args, prompt_pipeline=pipeline, **conflicts)
+
+    environment = EnvironmentContext(tmp_path, "SnapshotOS", "2026-12-11")
+    agent = AgentLoop(
+        *args, prompt_pipeline=pipeline, environment=environment, config=AgentConfig(mode="plan")
+    )
+    assert (await _run(agent))[-1].finish_reason == "completed"
+    (request,) = client.requests
+    assert request.system_prompt == f"Injected base\n\n{environment.render()}"
+    assert request.messages == (Message.user_text("Question"),)
 
 
 @pytest.mark.parametrize("interrupt", [False, True])
