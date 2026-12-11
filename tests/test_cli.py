@@ -134,3 +134,29 @@ def test_cli_passes_same_sandbox_to_tools_and_interactive_agent(monkeypatch):
     assert wired["sandbox"] is wired["wrapper"]
     assert wired["interactive_permissions"] is True
     assert wired["security_config"].sandbox_mode == "off"
+
+
+def test_main_wires_workspace_mcp_and_context_budget(monkeypatch, local_mcp_server):
+    from treejcode import cli
+
+    monkeypatch.setenv("TREEJCODE_API_KEY", "synthetic-test-key")
+    monkeypatch.setenv("TREEJCODE_CONTEXT_WINDOW", "1000")
+    client = FakeLLMClient([[MessageDoneEvent()]])
+
+    def run(app):
+        async def complete():
+            try:
+                statuses = {status.name: status.state for status in await app.agent.init_mcp()}
+                assert statuses == {"notes": "connected", "remote": "failed"}
+                events = [event async for event in app.agent.run("Question")]
+                assert events[-1].finish_reason == "completed"
+                names = {schema["name"] for schema in client.requests[0].tools}
+                assert "ToolSearch" in names and "mcp__notes__lookup" not in names
+            finally:
+                await app.agent.aclose()
+
+        asyncio.run(complete())
+
+    monkeypatch.setattr(cli, "create_llm_client", lambda _: client)
+    monkeypatch.setattr(cli.TreeJCodeApp, "run", run)
+    assert cli.main() == 0

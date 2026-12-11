@@ -188,3 +188,22 @@ def test_default_sandbox_is_implicit(isolated_config, monkeypatch):
     assert not config.security.sandbox_explicit
     assert not config.security.sandbox_allow_network
     assert config.security.sandbox_seccomp
+
+
+def test_mcp_settings_from_env(monkeypatch, tmp_path):
+    from treejcode.config import AppConfig
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TREEJCODE_MCP_CONNECT_TIMEOUT", "2")
+    monkeypatch.setenv("TREEJCODE_MCP_CALL_TIMEOUT", "3")
+    monkeypatch.setenv("TREEJCODE_CONTEXT_WINDOW", "4000")
+    monkeypatch.setenv("TREEJCODE_MCP_DEFER_RATIO", "0.2")
+    monkeypatch.setenv("TREEJCODE_ALLOW_PROJECT_MCP", "false")
+
+    assert AppConfig.from_env().mcp.model_dump() == {
+        "connect_timeout_seconds": 2.0,
+        "call_timeout_seconds": 3.0,
+        "context_window_tokens": 4000,
+        "defer_threshold_ratio": 0.2,
+        "allow_project_mcp": False,
+    }

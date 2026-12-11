@@ -32,6 +32,15 @@ _AGENT_ENV_FIELDS = {
     "tool_timeout_seconds": "TREEJCODE_TOOL_TIMEOUT",
 }
 
+_MCP_ENV_FIELDS = {
+    "connect_timeout_seconds": "TREEJCODE_MCP_CONNECT_TIMEOUT",
+    "call_timeout_seconds": "TREEJCODE_MCP_CALL_TIMEOUT",
+    "context_window_tokens": "TREEJCODE_CONTEXT_WINDOW",
+    "defer_threshold_ratio": "TREEJCODE_MCP_DEFER_RATIO",
+    "allow_project_mcp": "TREEJCODE_ALLOW_PROJECT_MCP",
+}
+
+
 _SECURITY_ENV_FIELDS = {
     "sandbox_mode": "TREEJCODE_SANDBOX_MODE",
     "sandbox_allow_network": "TREEJCODE_SANDBOX_ALLOW_NETWORK",
@@ -97,10 +106,21 @@ class AgentConfig(BaseModel):
         return path
 
 
+class MCPSettings(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    connect_timeout_seconds: float = Field(default=15.0, gt=0, allow_inf_nan=False)
+    call_timeout_seconds: float = Field(default=60.0, gt=0, allow_inf_nan=False)
+    context_window_tokens: int = Field(default=200_000, ge=1000)
+    defer_threshold_ratio: float = Field(default=0.10, ge=0.0, le=1.0)
+    allow_project_mcp: bool = True
+
+
 class AppConfig(BaseModel):
     llm: LLMConfig
     agent: AgentConfig = Field(default_factory=AgentConfig)
     security: SecurityConfig = Field(default_factory=SecurityConfig)
+    mcp: MCPSettings = Field(default_factory=MCPSettings)
 
     @classmethod
     def from_env(cls) -> Self:
@@ -123,6 +143,9 @@ class AppConfig(BaseModel):
         return cls(
             llm=LLMConfig.model_validate(values),
             agent=AgentConfig.model_validate(agent_values),
+            mcp=MCPSettings.model_validate(
+                {field: settings[key] for field, key in _MCP_ENV_FIELDS.items() if key in settings}
+            ),
             security=SecurityConfig.model_validate(
                 {
                     **security_values,

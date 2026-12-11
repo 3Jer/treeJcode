@@ -1,6 +1,7 @@
 """Tool middleware for serialized approvals and in-session rule learning."""
 
 import asyncio
+import json
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import replace
@@ -65,7 +66,7 @@ class PermissionMiddleware:
                         tool_use_id=tool_use_id,
                         tool_name=tool.name,
                         params=deepcopy(params),
-                        summary=str(params.get("command", params.get("path", tool.name))),
+                        summary=_summarize(tool.name, params),
                         reason=decision.reason,
                         layer=decision.layer,
                         suggested_rule=decision.suggested_rule,
@@ -130,3 +131,14 @@ class PermissionMiddleware:
             except (OSError, PermissionConfigError) as exc:
                 return ToolResult(content=f"Could not save permission rule: {exc}", is_error=True)
         return None
+
+
+def _summarize(name: str, params: dict[str, Any]) -> str:
+    for key in ("command", "path"):
+        if key in params:
+            return str(params[key])
+    if not params:
+        return name
+    preview = " ".join(json.dumps(params, ensure_ascii=False).splitlines())
+    summary = f"{name}({preview})"
+    return summary if len(summary) <= 120 else f"{summary[:118]}…)"

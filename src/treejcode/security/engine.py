@@ -104,6 +104,7 @@ class PermissionEngine:
         if (
             mode == "plan"
             and tool.category != "read"
+            and not (tool.name.startswith("mcp__") and rule is not None)
             and (
                 tool.name not in ("WriteFile", "EditFile")
                 or target is None
@@ -153,6 +154,11 @@ class PermissionEngine:
         )
 
     def _suggest_rule(self, tool: Tool, params: dict[str, Any], target: Path | None) -> str | None:
+        if tool.name.startswith("mcp__") and "*" not in tool.name:
+            try:
+                return parse_rule(tool.name, "allow").rule
+            except ValueError:
+                return None
         if tool.name == "Bash" and isinstance(command := params.get("command"), str):
             return _suggest_bash(command)
         if target is None or not target.is_relative_to(self.store.cwd):

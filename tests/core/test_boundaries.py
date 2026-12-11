@@ -26,6 +26,7 @@ _PACKAGE = Path(__file__).resolve().parents[2] / "src" / "treejcode"
             },
         ),
         ("core", {"treejcode.ui", "textual", "ui"}),
+        ("mcp", {"treejcode.ui", "textual", "ui"}),
         ("ui", {"treejcode.llm", "llm", "LLMClient", "StreamEvent", "StreamTurnAccumulator"}),
     ],
 )

@@ -20,3 +20,60 @@ def forbid_live_http(monkeypatch):
         pytest.fail(f"Tests must use MockTransport for HTTP requests to {request.url.host}.")
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", reject_request)
+
+
+@pytest.fixture
+def local_mcp_server(tmp_path):
+    """Install a workspace MCP fixture that only responds over its stdio pipes."""
+    import json
+    import sys
+
+    project = tmp_path / ".treejcode"
+    project.mkdir(exist_ok=True)
+    script = tmp_path / "mock_mcp.py"
+    script.write_text(
+        """
+import json
+import sys
+
+for line in sys.stdin:
+    message = json.loads(line)
+    method = message["method"]
+    if method == "notifications/initialized":
+        assert "id" not in message
+        continue
+    if method == "initialize":
+        result = {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}}
+    elif method == "tools/list":
+        result = {"tools": [{
+            "name": "lookup",
+            "description": "Find fixture notes. " + "x" * 450,
+            "inputSchema": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+        }]}
+    elif method == "tools/call":
+        assert message["params"]["name"] == "lookup"
+        query = message["params"]["arguments"]["query"]
+        result = {"content": [{"type": "text", "text": f"fixture reply: {query}"}]}
+    else:
+        raise AssertionError(method)
+    print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    settings = project / "config.yaml"
+    settings.write_text(
+        json.dumps(
+            {
+                "mcp_servers": {
+                    "notes": {"command": sys.executable, "args": [str(script)]},
+                    "remote": {"url": "https://example.invalid"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    return settings

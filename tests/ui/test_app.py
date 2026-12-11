@@ -576,3 +576,26 @@ async def test_sandbox_commands_report_and_switch_without_sending_a_model_reques
         assert "configured: off" in _transcript(pilot)
         assert _transcript(pilot).count("fell back to standard permission mode") == 1
         assert client.requests == []
+
+
+async def test_mcp_startup_shows_dim_failure_and_keeps_healthy_tools(tmp_path, local_mcp_server):
+    from treejcode.mcp.manager import MCPManager
+    from treejcode.ui.app import TreeJCodeApp
+    from treejcode.ui.widgets import MessageView
+
+    client = FakeLLMClient([[TextDeltaEvent(delta="Ready"), MessageDoneEvent()]])
+    security = SecurityConfig(sandbox_mode="off", global_config_dir=tmp_path / "global")
+    manager = MCPManager(tmp_path, security)
+    try:
+        app = TreeJCodeApp(_agent(client, tmp_path, mcp_manager=manager, security_config=security))
+        async with app.run_test() as pilot:
+            (notice,) = app.query(MessageView)
+            assert "MCP server 'remote' failed to connect: Streamable HTTP" in str(notice.content)
+            assert any(span.style == "dim" for span in notice.content.spans)
+            assert "State: Idle" in _status(pilot)
+            await _send(pilot, "Question")
+            await pilot.pause()
+            assert "Ready" in _transcript(pilot)
+            assert [schema["name"] for schema in client.requests[0].tools] == ["mcp__notes__lookup"]
+    finally:
+        await manager.aclose()
