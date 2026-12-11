@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from treejcode import tools
 
 
@@ -26,6 +28,27 @@ def test_default_tools_publish_schemas_and_execution_metadata():
         )
     assert "ReadFile first" in registry.get("EditFile").description
     assert "does not persist" in registry.get("Bash").description
+
+
+@pytest.mark.parametrize(
+    ("name", "guidance"),
+    [
+        (
+            "ReadFile",
+            ("Bash", "cat", "head", "tail", "before editing with EditFile", "offset", "limit"),
+        ),
+        ("WriteFile", ("Bash", "redirection", "echo", "cat >", "EditFile")),
+        ("EditFile", ("Bash", "sed", "awk", "ReadFile first")),
+        ("Glob", ("Bash", "find", "ls", "path pattern")),
+        ("Grep", ("Bash", "grep", "rg", "regular expression")),
+        ("Bash", ("builds", "tests", "git", "system commands", "cat", "sed", "find", "grep")),
+    ],
+)
+def test_default_tools_describe_when_to_prefer_dedicated_tools(name, guidance):
+    registry = tools.setup_default_tools(tools.ToolRegistry())
+    description = registry.get(name).description
+    for phrase in guidance:
+        assert phrase in description
 
 
 async def test_default_setup_disables_writes_and_commands_and_configures_timeout(tmp_path):

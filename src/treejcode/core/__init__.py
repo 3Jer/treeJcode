@@ -13,13 +13,29 @@ from treejcode.core.events import (
     TurnCompleteEvent,
     UsageAgentEvent,
 )
+from treejcode.core.prompt import (
+    AssembledPrompt,
+    EnvironmentContext,
+    PlanModeReminderProvider,
+    PromptContext,
+    PromptPipeline,
+    ReminderItem,
+    ReminderProvider,
+)
 
 __all__ = [
     "AgentErrorEvent",
     "AgentEvent",
     "AgentLoop",
+    "AssembledPrompt",
+    "EnvironmentContext",
     "FinishReason",
     "LoopCompleteEvent",
+    "PlanModeReminderProvider",
+    "PromptContext",
+    "PromptPipeline",
+    "ReminderItem",
+    "ReminderProvider",
     "TextDeltaAgentEvent",
     "ThinkingDeltaAgentEvent",
     "ToolResultEvent",

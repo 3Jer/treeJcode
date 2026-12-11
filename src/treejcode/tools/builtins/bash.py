@@ -25,8 +25,10 @@ def create_bash(default_timeout_ms: int = 120_000) -> BaseTool:
         name="Bash",
         description=(
             "Run a shell command in a fresh isolated subprocess rooted at the workspace directory. "
-            "Use the dedicated file tools for plain text reads and edits. Shell state such as cd "
-            "does not persist between calls. Standard output and error are captured; long output "
+            "Reserve Bash for builds, tests, git, and system commands. Use dedicated file tools "
+            "for reads, edits, and searches instead of cat, sed, find, and grep. "
+            "Shell state such as cd does not persist between calls. "
+            "Standard output and error are captured; long output "
             "is truncated to the last 30,000 characters, and a timeout kills the process group. "
             "Supply command as a shell string and timeout_ms in milliseconds (100 to 600,000, "
             f"default {default_timeout_ms})."

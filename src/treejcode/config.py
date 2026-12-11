@@ -40,7 +40,7 @@ class LLMConfig(BaseModel):
     max_tokens: int = 4096
     thinking_enabled: bool = False
     thinking_budget: int = 2048
-    system_prompt: str = "You are treeJcode, a helpful AI coding assistant."
+    system_prompt: str | None = None
     connect_timeout_seconds: float = 10.0
     read_timeout_seconds: float = 120.0
     write_timeout_seconds: float = 30.0
@@ -50,6 +50,11 @@ class LLMConfig(BaseModel):
     @classmethod
     def normalize_base_url(cls, value: str) -> str:
         return value.rstrip("/")
+
+    @field_validator("system_prompt")
+    @classmethod
+    def normalize_system_prompt(cls, value: str | None) -> str | None:
+        return (value or "").strip() or None
 
     @model_validator(mode="after")
     def validate_thinking_budget(self) -> Self:

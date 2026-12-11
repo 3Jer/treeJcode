@@ -78,6 +78,27 @@ async def test_openai_serializes_tool_schemas_and_history(tool_chat, tool_schema
     ]
 
 
+async def test_openai_separates_reminder_text_blocks_after_tool_results(tool_chat):
+    prefix = "<system-reminder>\nPrefix\n</system-reminder>"
+    suffix = "<system-reminder>\nSuffix\n</system-reminder>"
+    user = Message(
+        role="user",
+        content=[TextBlock(text=prefix), TextBlock(text="Fix the bug"), TextBlock(text=suffix)],
+    )
+    call = Message(role="assistant", content=[ToolUseBlock(id="read", name="ReadFile")])
+    result = Message(
+        role="user",
+        content=[ToolResultBlock(tool_use_id="read", content="Contents"), TextBlock(text=suffix)],
+    )
+    payload, _ = await tool_chat("openai", ["[DONE]"], messages=[user, call, result])
+    first, assistant, tool, last = payload["messages"]
+    assert first == {"role": "user", "content": f"{prefix}\n\nFix the bug\n\n{suffix}"}
+    assert assistant["tool_calls"][0]["id"] == "read"
+    assert tool == {"role": "tool", "tool_call_id": "read", "content": "Contents"}
+    assert last == {"role": "user", "content": suffix}
+    assert user.text_content() == f"{prefix}Fix the bug{suffix}"
+
+
 @pytest.mark.parametrize("tools", [None, []])
 async def test_openai_omits_empty_schemas(tool_chat, tools):
     payload, _ = await tool_chat("openai", ["[DONE]"], tools=tools)

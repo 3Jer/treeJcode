@@ -68,8 +68,8 @@ class OpenAIClient(HTTPStreamingClient):
 
 
 def _wire_messages(message: Message) -> Iterator[dict[str, Any]]:
-    text = message.text_content()
     if message.role == "assistant":
+        text = message.text_content()
         wire: dict[str, Any] = {"role": "assistant", "content": text}
         calls = message.tool_uses()
         if calls:
@@ -91,8 +91,9 @@ def _wire_messages(message: Message) -> Iterator[dict[str, Any]]:
     results = [block for block in message.content if isinstance(block, ToolResultBlock)]
     for result in results:
         yield {"role": "tool", "tool_call_id": result.tool_use_id, "content": result.content}
-    if not results or any(isinstance(block, TextBlock) for block in message.content):
-        yield {"role": "user", "content": text}
+    texts = [block.text for block in message.content if isinstance(block, TextBlock)]
+    if not results or texts:
+        yield {"role": "user", "content": "\n\n".join(texts)}
 
 
 @dataclass

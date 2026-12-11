@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import platform
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import aclosing
 from typing import Any
@@ -21,7 +20,15 @@ from treejcode.core.events import (
     UsageAgentEvent,
 )
 from treejcode.core.plan_mode import PlanModeMiddleware
-from treejcode.core.prompt import PromptBuilder, build_system_prompt
+from treejcode.core.prompt import (
+    AssembledPrompt,
+    EnvironmentContext,
+    PlanModeReminderProvider,
+    PromptContext,
+    PromptPipeline,
+    ReminderProvider,
+    collect_environment,
+)
 from treejcode.core.scheduler import execute_tool_batches, partition_tool_calls
 from treejcode.core.state import TurnDecision, classify_turn, is_max_tokens_stop
 from treejcode.llm.base import (
@@ -64,16 +71,25 @@ class AgentLoop:
         config: AgentConfig | None = None,
         base_system_prompt: str | None = None,
         os_name: str | None = None,
-        prompt_builder: PromptBuilder | None = None,
+        environment: EnvironmentContext | None = None,
+        prompt_pipeline: PromptPipeline | None = None,
+        reminder_providers: Sequence[ReminderProvider] | None = None,
     ) -> None:
         self._client = client
         self._conversation = conversation
         self._registry = registry
         self._tool_context = tool_context
         self._config = config.model_copy() if config is not None else AgentConfig()
-        self._base_system_prompt = base_system_prompt
-        self._os_name = platform.system() if os_name is None else os_name
-        self._prompt_builder = prompt_builder if prompt_builder is not None else build_system_prompt
+        self._os_name = os_name
+        self._environment = environment
+        if prompt_pipeline is None:
+            prompt_pipeline = PromptPipeline(
+                base_system_prompt=base_system_prompt,
+                providers=[PlanModeReminderProvider(), *(reminder_providers or ())],
+            )
+        elif base_system_prompt is not None or reminder_providers is not None:
+            raise ValueError("prompt_pipeline cannot be combined with a base prompt or reminders.")
+        self._prompt_pipeline = prompt_pipeline
         self._plan_mode = PlanModeMiddleware(
             get_mode=lambda: self.mode, plan_file=self._config.plan_file
         )
@@ -226,12 +242,23 @@ class AgentLoop:
     async def _stream_turn(
         self, accumulator: StreamTurnAccumulator, iteration: int, cancellation: Cancellation
     ) -> AsyncGenerator[ThinkingDeltaAgentEvent | TextDeltaAgentEvent | UsageAgentEvent, None]:
-        prompt = self._prompt_builder(
-            self._base_system_prompt,
-            cwd=self._tool_context.cwd,
-            os_name=self._os_name,
-            mode=self.mode,
-            plan_file=self._config.plan_file,
+        if self._environment is None:
+            self._environment = await cancellation.wait(
+                collect_environment(self._tool_context.cwd, os_name=self._os_name)
+            )
+        prompt = self._prompt_pipeline.assemble(
+            environment=self._environment,
+            messages=self._conversation.messages,
+            tools=self._registry.get_schemas() or None,
+            context=PromptContext(
+                cwd=self._tool_context.cwd,
+                mode=self.mode,
+                plan_file=self._config.plan_file,
+                iteration=iteration,
+                available_tools=tuple(
+                    tool.name for tool in self._registry.list_tools(enabled_only=True)
+                ),
+            ),
         )
         previous_usage = self._conversation.total_usage
         demand = asyncio.Event()
@@ -277,7 +304,7 @@ class AgentLoop:
 
     async def _read_provider_stream(
         self,
-        prompt: str,
+        prompt: AssembledPrompt,
         demand: asyncio.Event,
         closing: asyncio.Event,
         events: asyncio.Queue[_StreamItem],
@@ -287,9 +314,9 @@ class AgentLoop:
         try:
             cancellation.check()
             stream = self._client.stream_chat(
-                system_prompt=prompt,
-                messages=self._conversation.messages,
-                tools=self._registry.get_schemas() or None,
+                system_prompt=prompt.system_prompt,
+                messages=prompt.messages,
+                tools=prompt.tools,
             )
             try:
                 while True:

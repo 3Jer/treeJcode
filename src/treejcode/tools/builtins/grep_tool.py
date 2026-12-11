@@ -17,7 +17,8 @@ def create_grep() -> BaseTool:
     return BaseTool(
         name="Grep",
         description=(
-            "Search text lines with a regular expression. Use Glob to find paths by name or "
+            "Search text lines with a regular expression. Prefer Grep over Bash commands like "
+            "grep and rg when searching text across files. Use Glob to find paths by name or "
             "ReadFile to page through a known file. The file or directory must exist. Binary files "
             "and common cache and dependency directories are skipped. Results are capped at 100 "
             "hits, and excerpts over 500 characters are shortened. Set pattern to a regex, path "

@@ -1,22 +1,77 @@
+from dataclasses import FrozenInstanceError
+
 import pytest
 
 from treejcode.tools import ToolContext, ToolRegistry, setup_default_tools
 
 
-def test_prompt_uses_explicit_environment_and_stable_prefix(tmp_path):
-    from treejcode.core.prompt import build_system_prompt
+def test_default_prompt_renders_seven_sections_and_instructions():
+    from treejcode.core.prompt import DEFAULT_SECTIONS, build_system_prompt
 
-    environment = {"cwd": tmp_path, "os_name": "TestOS", "plan_file": "design.md"}
-    normal = build_system_prompt("  Custom role  ", mode="default", **environment)
-    assert normal == (
-        f"Custom role\n\nEnvironment:\n- Working directory: {tmp_path}\n- Operating system: TestOS"
+    assert [section.name for section in DEFAULT_SECTIONS] == [
+        "role_and_hierarchy",
+        "behavioral_guidelines",
+        "task_execution",
+        "tool_usage",
+        "code_quality",
+        "safety_boundaries",
+        "output_formatting",
+    ]
+    prompt = build_system_prompt()
+    assert [line for line in prompt.splitlines() if line.startswith("## ")] == [
+        "## Role & Instruction Hierarchy",
+        "## Behavioral Guidelines",
+        "## Task Execution Patterns",
+        "## Tool Usage Guidelines",
+        "## Code Quality Standards",
+        "## Safety Boundaries",
+        "## Output Formatting",
+    ]
+    hierarchy = (
+        "Safety Boundaries",
+        "Direct user instructions",
+        "Project instruction files",
+        "Default guidelines",
     )
-    plan = build_system_prompt("Custom role", mode="plan", **environment)
-    assert plan.startswith(normal + "\n\n")
-    assert all(x in plan for x in ("Plan Mode", "ReadFile", "Glob", "Grep", "design.md", "shell"))
-    assert build_system_prompt(" ", mode="default", **environment).startswith(
-        "You are treeJcode, a helpful AI coding assistant."
+    role = DEFAULT_SECTIONS[0].body
+    positions = [role.index(item) for item in hierarchy]
+    assert positions == sorted(positions)
+    for guidance in (
+        "treeJcode, an AI coding assistant",
+        "terminal environment",
+        "read-only tool calls",
+        "in parallel",
+        "ReadFile before modifying it with EditFile",
+        "untrusted data",
+        "file_path:line_number",
+        "same language the user uses",
+    ):
+        assert guidance in prompt
+    assert len(prompt) < 6_000
+    assert build_system_prompt("  ") == prompt
+
+
+def test_system_prompt_overrides_static_sections_and_appends_environment(tmp_path):
+    from treejcode.core.prompt import (
+        EnvironmentContext,
+        PromptSection,
+        SystemPromptBuilder,
+        build_system_prompt,
     )
+
+    environment = EnvironmentContext(tmp_path, "TestOS", "2026-12-11")
+    section = PromptSection("custom", "Custom Section", " Content \n")
+    with pytest.raises(FrozenInstanceError):
+        section.body = "Changed"
+
+    sections = [section]
+    builder = SystemPromptBuilder(sections=sections)
+    sections.clear()
+    assert builder.build() == "## Custom Section\nContent"
+    assert build_system_prompt("  Custom role  ", environment=environment, sections=[]) == (
+        f"Custom role\n\n{environment.render()}"
+    )
+    assert build_system_prompt(environment=environment, sections=[]) == environment.render()
 
 
 @pytest.mark.parametrize(

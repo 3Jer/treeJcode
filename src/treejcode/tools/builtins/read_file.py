@@ -12,7 +12,9 @@ def create_read_file() -> BaseTool:
     return BaseTool(
         name="ReadFile",
         description=(
-            "Read numbered lines from an existing UTF-8 text file. Use Glob for paths or Grep "
+            "Read numbered lines from an existing UTF-8 text file. Prefer ReadFile over Bash "
+            "commands like cat, head, and tail. Read the file before editing with EditFile. "
+            "Use offset and limit to page through large files. Use Glob for paths or Grep "
             "to search content; directories and binary files cannot be read here. Request another "
             "page when the footer shows more lines. Lines over 2,000 characters are shortened. "
             "Set path to an absolute path or one relative to the workspace. Set offset to a "

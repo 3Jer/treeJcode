@@ -28,13 +28,25 @@ def test_provider_defaults_and_key_fallback(monkeypatch, provider, key_name, mod
     assert config.max_tokens == 4096
     assert config.thinking_enabled is False
     assert config.thinking_budget == 2048
-    assert config.system_prompt == "You are treeJcode, a helpful AI coding assistant."
+    assert config.system_prompt is None
     assert (
         config.connect_timeout_seconds,
         config.read_timeout_seconds,
         config.write_timeout_seconds,
         config.pool_timeout_seconds,
     ) == (10.0, 120.0, 30.0, 10.0)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"), [("   ", None), ("  Custom prompt  ", "Custom prompt")]
+)
+def test_system_prompt_from_environment_is_normalized(monkeypatch, value, expected):
+    from treejcode.config import AppConfig, LLMConfig
+
+    assert LLMConfig().system_prompt is None
+    assert LLMConfig(system_prompt=value).system_prompt == expected
+    monkeypatch.setenv("TREEJCODE_SYSTEM_PROMPT", value)
+    assert AppConfig.from_env().llm.system_prompt == expected
 
 
 def test_dotenv_loads_settings_without_overriding_process_environment(monkeypatch, tmp_path):

@@ -1,7 +1,7 @@
 import pytest
 
 from treejcode.llm.base import ErrorEvent, MessageDoneEvent, ToolUseEvent
-from treejcode.session.models import Message, ToolResultBlock, ToolUseBlock
+from treejcode.session.models import Message, TextBlock, ToolResultBlock, ToolUseBlock
 
 
 def _start(index, **fields):
@@ -53,6 +53,54 @@ async def test_anthropic_tool_schemas_and_history(tool_chat, tool_schema):
             ],
         },
     ]
+
+
+async def test_anthropic_keeps_reminders_in_discrete_blocks(tool_chat):
+    prefix = "<system-reminder>\nPrefix\n</system-reminder>"
+    suffix = "<system-reminder>\nSuffix\n</system-reminder>"
+    call = Message(role="assistant", content=[ToolUseBlock(id="read", name="ReadFile")])
+    payload, _ = await tool_chat(
+        "anthropic",
+        [{"type": "message_stop"}],
+        system_prompt="Static instructions",
+        messages=[
+            Message(
+                role="user",
+                content=[TextBlock(text=text) for text in (prefix, "Fix the bug", suffix)],
+            ),
+            call,
+            Message(
+                role="user",
+                content=[
+                    ToolResultBlock(tool_use_id="read", content="Contents"),
+                    TextBlock(text=suffix),
+                ],
+            ),
+        ],
+    )
+    assert payload["system"] == "Static instructions"
+    first, assistant, last = payload["messages"]
+    assert first == {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": prefix},
+            {"type": "text", "text": "Fix the bug"},
+            {"type": "text", "text": suffix},
+        ],
+    }
+    assert assistant["content"][0]["id"] == "read"
+    assert last == {
+        "role": "user",
+        "content": [
+            {
+                "type": "tool_result",
+                "tool_use_id": "read",
+                "content": "Contents",
+                "is_error": False,
+            },
+            {"type": "text", "text": suffix},
+        ],
+    }
 
 
 @pytest.mark.parametrize("tools", [None, []])

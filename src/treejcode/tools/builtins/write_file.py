@@ -16,8 +16,9 @@ def create_write_file() -> BaseTool:
     return BaseTool(
         name="WriteFile",
         description=(
-            "Create a text file or replace its entire contents. Use EditFile for a targeted edit "
-            "instead. Missing parent directories are created, and an existing file is overwritten; "
+            "Create a text file or replace its entire contents. Prefer WriteFile over Bash "
+            "redirection with echo or cat > when writing a whole file. Use EditFile for targeted "
+            "edits. Missing parent directories are created, and an existing file is overwritten; "
             "the destination cannot be a directory. Supply an absolute or workspace-relative path "
             "and content as the complete UTF-8 text to write."
         ),
