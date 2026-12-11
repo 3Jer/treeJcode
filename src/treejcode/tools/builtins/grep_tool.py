@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from treejcode.tools.base import BaseTool, ToolContext, ToolResult
-from treejcode.tools.builtins._fs import is_binary_file, iter_files, resolve_path
+from treejcode.tools.builtins._fs import is_binary_file, iter_files, resolve_path, search_target
 
 _LIMIT = 100
 _LINE_LIMIT = 500
@@ -45,20 +45,30 @@ def create_grep() -> BaseTool:
 async def _execute(params: dict[str, Any], ctx: ToolContext) -> ToolResult:
     path = resolve_path(params.get("path", "."), ctx)
     return await asyncio.to_thread(
-        _grep, path, params["pattern"], params.get("include"), params.get("case_sensitive", True)
+        _grep,
+        path,
+        params["pattern"],
+        params.get("include"),
+        params.get("case_sensitive", True),
+        ctx.search_root,
     )
 
 
-def _grep(path: Path, pattern: str, include: str | None, case_sensitive: bool) -> ToolResult:
+def _grep(
+    path: Path, pattern: str, include: str | None, case_sensitive: bool, root: Path | None
+) -> ToolResult:
     try:
         regex = re.compile(pattern, 0 if case_sensitive else re.IGNORECASE)
     except re.error as exc:
         return ToolResult(content=f"Invalid regex: {exc}", is_error=True)
 
-    if path.is_file():
+    target = search_target(path, root)
+    if target is None:
+        return ToolResult(content=f"Search path {path} is unavailable in scope.", is_error=True)
+    if target.is_file():
         base, files = path.parent, (path,)
-    elif path.is_dir():
-        base, files = path, iter_files(path)
+    elif target.is_dir():
+        base, files = target, iter_files(target)
     else:
         return ToolResult(
             content=f"Search path {path} is not an existing file or directory.", is_error=True
@@ -69,10 +79,11 @@ def _grep(path: Path, pattern: str, include: str | None, case_sensitive: bool) -
     for file in files:
         if include is not None and not fnmatchcase(file.name, include):
             continue
-        if not file.is_file() or is_binary_file(file):
+        target = search_target(file, root)
+        if target is None or not target.is_file() or is_binary_file(target):
             continue
         relative = file.relative_to(base).as_posix()
-        with file.open(encoding="utf-8", errors="replace") as stream:
+        with target.open(encoding="utf-8", errors="replace") as stream:
             for number, line in enumerate(stream, start=1):
                 line = line.removesuffix("\n")
                 if not regex.search(line):

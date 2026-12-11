@@ -107,3 +107,30 @@ def test_invalid_config_reports_actionable_error(monkeypatch, capsys):
     monkeypatch.setenv("TREEJCODE_MAX_TOKENS", "invalid")
     assert cli.main() == 2
     assert "max_tokens" in capsys.readouterr().err
+
+
+def test_cli_passes_same_sandbox_to_tools_and_interactive_agent(monkeypatch):
+    from treejcode import cli
+
+    monkeypatch.setenv("TREEJCODE_API_KEY", "synthetic-test-key")
+    wired = {}
+
+    def setup(registry, *, bash_command_wrapper):
+        wired["wrapper"] = bash_command_wrapper
+        return registry
+
+    def agent(**kwargs):
+        wired.update(kwargs)
+        return kwargs
+
+    monkeypatch.setattr(cli, "create_llm_client", lambda config: FakeLLMClient([]))
+    monkeypatch.setattr(cli, "setup_default_tools", setup)
+    monkeypatch.setattr(cli, "AgentLoop", agent)
+    monkeypatch.setattr(
+        cli, "TreeJCodeApp", lambda agent: type("App", (), {"run": lambda self: None})()
+    )
+
+    assert cli.main() == 0
+    assert wired["sandbox"] is wired["wrapper"]
+    assert wired["interactive_permissions"] is True
+    assert wired["security_config"].sandbox_mode == "off"

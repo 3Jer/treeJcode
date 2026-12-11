@@ -1,7 +1,9 @@
 import asyncio
+from pathlib import Path
 
 import pytest
 
+from treejcode.config import AgentConfig
 from treejcode.core import AgentLoop
 from treejcode.llm.base import (
     ErrorEvent,
@@ -13,18 +15,23 @@ from treejcode.llm.base import (
     UsageEvent,
 )
 from treejcode.llm.fake import FakeLLMClient
+from treejcode.security.models import SecurityConfig
 from treejcode.session.manager import ConversationManager
 from treejcode.session.models import Message, TokenUsage, ToolResultBlock, ToolUseBlock
 from treejcode.tools import BaseTool, ToolContext, ToolRegistry, ToolResult
 
 
-def _agent(client, tmp_path, *, conversation=None, prompt=None, registry=None):
+def _agent(client, tmp_path, *, conversation=None, prompt=None, registry=None, **options):
+    options.setdefault(
+        "security_config", SecurityConfig(sandbox_mode="off", global_config_dir=tmp_path / "global")
+    )
     return AgentLoop(
         client,
         conversation or ConversationManager(),
         registry or ToolRegistry(),
         ToolContext(cwd=tmp_path),
         base_system_prompt=prompt,
+        **options,
     )
 
 
@@ -310,7 +317,7 @@ async def test_react_tool_views_stream_results_and_preview_without_truncating_hi
     output = "First line\n" + "long output " * 40 + "END OF FILE"
 
     async def read(params, ctx):
-        if params["path"] == "failed.txt":
+        if Path(params["path"]).name == "failed.txt":
             return ToolResult(content="File not found", is_error=True)
         started.set()
         await release.wait()
@@ -340,7 +347,9 @@ async def test_react_tool_views_stream_results_and_preview_without_truncating_hi
     async with app.run_test(size=(105, 25)) as pilot:
         await _send(pilot, "Read")
         await asyncio.wait_for(started.wait(), 2)
-        await pilot.pause()
+        async with asyncio.timeout(2):
+            while not str(list(app.query(ToolCallView))[1].content).startswith("✗"):
+                await pilot.pause()
 
         first, second = app.query(ToolCallView)
         assert '⚙ ReadFile(path="main.py")' in str(first.content)
@@ -375,6 +384,8 @@ async def test_shift_tab_toggles_mode_only_while_idle(tmp_path):
     app = TreeJCodeApp(_agent(client, tmp_path))
     async with app.run_test() as pilot:
         assert "Mode: Default" in _status(pilot)
+        await pilot.press("shift+tab")
+        assert "Mode: AcceptEdits" in _status(pilot)
         await pilot.press("shift+tab")
         assert "Mode: Plan" in _status(pilot)
         assert app.agent.mode == "plan"
@@ -420,7 +431,9 @@ async def test_escape_interrupts_tool_and_allows_a_followup(tmp_path):
             [TextDeltaEvent(delta="Still here"), MessageDoneEvent()],
         ]
     )
-    app = TreeJCodeApp(_agent(client, tmp_path, registry=registry))
+    app = TreeJCodeApp(
+        _agent(client, tmp_path, registry=registry, config=AgentConfig(mode="bypassPermissions"))
+    )
     async with app.run_test() as pilot:
         await _send(pilot, "Run slow tool")
         await asyncio.wait_for(started.wait(), 2)
@@ -453,3 +466,113 @@ async def test_initial_transcript_displays_tool_history(tmp_path):
         assert 'ReadFile(path="old.txt")' in transcript
         assert "Past result" in transcript
         assert "Past answer" in transcript
+
+
+@pytest.mark.parametrize("choice", ["y", "n", "a", "escape"])
+async def test_permission_prompt_resolves_choice_and_restores_input(tmp_path, choice):
+    import json
+
+    from treejcode.tools import setup_default_tools
+    from treejcode.ui.app import TreeJCodeApp
+    from treejcode.ui.widgets import ChatInput, PermissionPromptView
+
+    def write(call_id, content):
+        return [
+            ToolUseEvent(
+                id=call_id, name="WriteFile", input={"path": "note.txt", "content": content}
+            ),
+            MessageDoneEvent(stop_reason="tool_use"),
+        ]
+
+    reply = [TextDeltaEvent(delta="Done"), MessageDoneEvent()]
+    client = FakeLLMClient([write("first", "first"), reply, write("second", "second"), reply])
+    app = TreeJCodeApp(
+        _agent(
+            client,
+            tmp_path,
+            registry=setup_default_tools(ToolRegistry()),
+            interactive_permissions=True,
+        )
+    )
+    async with app.run_test(size=(90, 30)) as pilot:
+        await _send(pilot, "Write the note")
+        await pilot.pause()
+        prompt = app.query_one(PermissionPromptView)
+        panel = str(prompt.query_one("#permission-details").content)
+        assert "WriteFile" in panel and "note.txt" in panel and "mode" in panel
+        assert "(y) Allow once" in panel and "(n) Deny" in panel
+        assert "(a) Always allow [WriteFile(note.txt)]" in panel
+        assert "Waiting for approval..." in _status(pilot)
+        assert app.query_one(ChatInput).read_only and prompt.has_focus
+        await pilot.press(choice)
+        await pilot.pause()
+        assert not app.query(PermissionPromptView)
+        assert not app.query_one(ChatInput).read_only and app.query_one(ChatInput).has_focus
+        assert "State: Idle" in _status(pilot)
+        target = tmp_path / "note.txt"
+        rule_file = tmp_path / ".treejcode/permissions.local.json"
+        if choice in ("y", "a"):
+            assert target.read_text() == "first"
+        else:
+            assert not target.exists()
+        if choice == "escape":
+            assert "[Cancelled]" in _transcript(pilot)
+        if choice == "n":
+            result = client.requests[1].messages[-1].content[0]
+            assert result.is_error and "denied by user" in result.content
+        if choice == "a":
+            assert json.loads(rule_file.read_text())["rules"][0]["rule"] == "WriteFile(note.txt)"
+            await _send(pilot, "Write it again")
+            await pilot.pause()
+            assert not app.query(PermissionPromptView)
+            assert target.read_text() == "second"
+        else:
+            assert not rule_file.exists()
+
+
+async def test_sandbox_commands_report_and_switch_without_sending_a_model_request(
+    tmp_path, monkeypatch
+):
+    from treejcode.security.os_sandbox import OsSandbox
+    from treejcode.ui.app import TreeJCodeApp
+
+    client = FakeLLMClient([])
+    calls = []
+
+    async def probe(argv):
+        calls.append(argv)
+        return len(calls) in (2, 3)
+
+    monkeypatch.setattr("sys.platform", "linux")
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/bwrap" if name == "bwrap" else None)
+    security = SecurityConfig(global_config_dir=tmp_path / "global")
+    app = TreeJCodeApp(
+        _agent(
+            client,
+            tmp_path,
+            security_config=security,
+            sandbox=OsSandbox(security, probe_runner=probe),
+        )
+    )
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        assert "Sandbox: Off" in _status(pilot)
+        assert _transcript(pilot).count("fell back to standard permission mode") == 1
+        await _send(pilot, "/sandbox")
+        assert "configured: auto_allow" in _transcript(pilot)
+        assert "effective: off" in _transcript(pilot)
+        await _send(pilot, "/sandbox auto")
+        assert "Sandbox: Auto" in _status(pilot)
+        await _send(pilot, "/sandbox on")
+        assert "Sandbox: On" in _status(pilot)
+        await _send(pilot, "/sandbox auto")
+        assert "Sandbox: On" in _status(pilot)
+        assert "bubblewrap sandbox unavailable" in _transcript(pilot)
+        await _send(pilot, "/sandbox off")
+        assert "Sandbox: Off" in _status(pilot)
+        await _send(pilot, "/sandbox unknown")
+        assert "/sandbox [auto|on|off|status]" in _transcript(pilot)
+        await _send(pilot, "/sandbox status")
+        assert "configured: off" in _transcript(pilot)
+        assert _transcript(pilot).count("fell back to standard permission mode") == 1
+        assert client.requests == []

@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from rich.cells import cell_len
 from rich.text import Text
-from textual.app import RenderResult
+from textual.app import ComposeResult, RenderResult
 from textual.binding import Binding
 from textual.containers import VerticalScroll
 from textual.geometry import Size
@@ -14,6 +14,8 @@ from textual.message import Message as TextualMessage
 from textual.widgets import Static, TextArea
 
 from treejcode.config import AgentMode
+from treejcode.core.events import PermissionRequestEvent
+from treejcode.security.models import ApprovalChoice, SandboxMode
 from treejcode.session.models import (
     ContentBlock,
     TextBlock,
@@ -24,6 +26,14 @@ from treejcode.session.models import (
 )
 
 type ChatState = str
+
+_MODE_LABELS = {
+    "default": "Default",
+    "acceptEdits": "AcceptEdits",
+    "plan": "Plan",
+    "bypassPermissions": "Bypass",
+}
+SANDBOX_LABELS = {"auto_allow": "Auto", "enabled": "On", "off": "Off"}
 
 
 def _preview(value: str, limit: int = 200) -> str:
@@ -74,7 +84,9 @@ class MessageView(Static):
         self._role = role
         self.set_content(blocks)
 
-    def set_content(self, blocks: Sequence[ContentBlock], notice: str = "") -> None:
+    def set_content(
+        self, blocks: Sequence[ContentBlock], notice: str = "", *, notice_style: str | None = None
+    ) -> None:
         title = "You" if self._role == "user" else "Assistant"
         if blocks and isinstance(blocks[0], ToolResultBlock):
             title = "Tool results"
@@ -94,7 +106,9 @@ class MessageView(Static):
                 content.append(_preview(block.content))
         if notice:
             content.append("\n")
-            content.append(notice, style="dim" if notice == "[Cancelled]" else "bold red")
+            content.append(
+                notice, style=notice_style or ("dim" if notice == "[Cancelled]" else "bold red")
+            )
         self.update(content)
 
 
@@ -118,17 +132,63 @@ class ToolCallView(Static):
         self.update(Text(f"✗ {self._label} {notice}", style="dim"))
 
 
+class PermissionPromptView(VerticalScroll, can_focus=True):
+    BINDINGS = [
+        Binding("y", "decide('allow_once')", show=False),
+        Binding("n", "decide('deny')", show=False),
+        Binding("a", "decide('allow_always')", show=False),
+    ]
+
+    class Decided(TextualMessage):
+        def __init__(self, prompt: "PermissionPromptView", choice: ApprovalChoice) -> None:
+            super().__init__()
+            self.prompt = prompt
+            self.choice = choice
+
+    def __init__(self, request: PermissionRequestEvent) -> None:
+        super().__init__()
+        self.request = request
+
+    def compose(self) -> ComposeResult:
+        request = self.request
+        text = Text(request.tool_name, style="bold")
+        if request.out_of_sandbox:
+            text.append(" [OUT OF SANDBOX]", style="bold yellow")
+        if request.params:
+            text.append("\n")
+            text.append(json.dumps(request.params, ensure_ascii=False, indent=2))
+        elif request.summary != request.tool_name:
+            text.append(f"\n{request.summary}")
+        text.append(f"\n{request.reason} ({request.layer})")
+        text.append("\n(y) Allow once   (n) Deny", style="bold")
+        if request.suggested_rule is not None:
+            text.append(f"   (a) Always allow [{request.suggested_rule}]", style="bold")
+        yield Static(text, id="permission-details", markup=False)
+
+    def action_decide(self, choice: ApprovalChoice) -> None:
+        if choice != "allow_always" or self.request.suggested_rule is not None:
+            self.post_message(self.Decided(self, choice))
+
+
 class StatusBar(Static):
     def __init__(
-        self, provider: str, model: str, usage: TokenUsage, *, mode: AgentMode = "default"
+        self,
+        provider: str,
+        model: str,
+        usage: TokenUsage,
+        *,
+        mode: AgentMode = "default",
+        sandbox: SandboxMode = "off",
     ) -> None:
         super().__init__(markup=False)
         self._provider = provider
         self._identity = f"{provider} / {model}"
-        self.set_status(usage, "Idle", mode=mode)
+        self.set_status(usage, "Idle", mode=mode, sandbox=sandbox)
 
-    def set_status(self, usage: TokenUsage, state: ChatState, *, mode: AgentMode) -> None:
-        self._mode_label = f"Mode: {mode.title()}"
+    def set_status(
+        self, usage: TokenUsage, state: ChatState, *, mode: AgentMode, sandbox: SandboxMode = "off"
+    ) -> None:
+        self._mode_label = f"Mode: {_MODE_LABELS[mode]} | Sandbox: {SANDBOX_LABELS[sandbox]}"
         self._tokens = (
             f"Tokens: {usage.input_tokens} in / {usage.output_tokens} out "
             f"(Total: {usage.total_tokens})"

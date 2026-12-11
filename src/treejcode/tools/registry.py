@@ -58,17 +58,24 @@ class ToolRegistry:
     def add_middleware(self, middleware: ToolMiddleware) -> None:
         self._middleware.append(middleware)
 
-    async def execute(self, name: str, params: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    def validate_call(self, name: str, params: dict[str, Any]) -> ToolResult | None:
+        """Report invalid calls before external middleware asks for approval."""
         tool = self.get(name)
         if tool is None:
             return ToolResult(content=f"Unknown tool: {name}", is_error=True)
         if not self.is_enabled(name):
             return ToolResult(content=f"Tool '{name}' is currently disabled.", is_error=True)
+        error = _parameter_error(params, tool.input_schema)
+        if error is not None:
+            return ToolResult(content=f"Invalid parameters for {name}: {error}", is_error=True)
+        return None
 
+    async def execute(self, name: str, params: dict[str, Any], ctx: ToolContext) -> ToolResult:
         try:
-            error = _parameter_error(params, tool.input_schema)
+            error = self.validate_call(name, params)
             if error is not None:
-                return ToolResult(content=f"Invalid parameters for {name}: {error}", is_error=True)
+                return error
+            tool = self._tools[name]
 
             middleware = tuple(self._middleware)
 

@@ -120,3 +120,73 @@ async def test_bash_timeout_returns_when_detached_child_inherits_output(tmp_path
         assert "detached child started" in result.content
     finally:
         (tmp_path / "stop").touch()
+
+
+@pytest.mark.parametrize("outcome", ["success", "error", "cancel"])
+async def test_bash_command_wrapper_releases_fd_on_spawn(tmp_path, monkeypatch, outcome):
+    import os
+
+    from treejcode.tools.base import PreparedCommand
+
+    read_fd, write_fd = os.pipe()
+    os.close(write_fd)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    cleanup_calls = []
+
+    def cleanup():
+        cleanup_calls.append(read_fd)
+        os.close(read_fd)
+
+    class Wrapper:
+        async def prepare(self, command, cwd):
+            assert (command, cwd) == ("true", tmp_path)
+            return PreparedCommand(
+                argv=("/bin/sh", "-c", command), cwd=cwd, pass_fds=(read_fd,), cleanup=cleanup
+            )
+
+    spawn = asyncio.create_subprocess_exec
+
+    async def create(*argv, **kwargs):
+        assert kwargs["pass_fds"] == (read_fd,)
+        os.fstat(read_fd)
+        started.set()
+        if outcome == "cancel":
+            await release.wait()
+        if outcome in ("error", "cancel"):
+            raise OSError("simulated spawn failure")
+        return await spawn(*argv, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create)
+    try:
+        registry = ToolRegistry()
+        registry.register(builtins.create_bash(command_wrapper=Wrapper()))
+        run = asyncio.create_task(
+            registry.execute("Bash", {"command": "true"}, ToolContext(tmp_path))
+        )
+        if outcome == "cancel":
+            await asyncio.wait_for(started.wait(), 2)
+            run.cancel()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await run
+        else:
+            result = await asyncio.wait_for(run, 2)
+            assert result.is_error is (outcome == "error")
+        assert cleanup_calls == [read_fd]
+        with pytest.raises(OSError):
+            os.fstat(read_fd)
+    finally:
+        if not cleanup_calls:
+            os.close(read_fd)
+
+
+async def test_wrapper_failure_is_a_tool_error(tmp_path):
+    class FailedWrapper:
+        async def prepare(self, command, cwd):
+            raise RuntimeError("Linux sandbox unavailable")
+
+    result = await builtins.create_bash(command_wrapper=FailedWrapper()).execute(
+        {"command": "true"}, ToolContext(tmp_path)
+    )
+    assert result.is_error and result.content == "Linux sandbox unavailable"

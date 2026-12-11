@@ -158,3 +158,33 @@ def test_agent_config_reads_environment(monkeypatch, isolated_config):
     assert (agent.max_iterations, agent.max_tool_concurrency) == (7, 3)
     assert agent.plan_file == "implementation.md"
     assert agent.tool_timeout_seconds == 1.5
+
+
+def test_security_configuration_from_environment(isolated_config, monkeypatch, tmp_path):
+    from treejcode.config import AppConfig
+
+    monkeypatch.setenv("TREEJCODE_PERMISSION_MODE", "acceptEdits")
+    monkeypatch.setenv("TREEJCODE_SANDBOX_MODE", "enabled")
+    monkeypatch.setenv("TREEJCODE_SANDBOX_ALLOW_NETWORK", "yes")
+    monkeypatch.setenv("TREEJCODE_SANDBOX_SECCOMP", "0")
+    monkeypatch.setenv("TREEJCODE_ALLOWED_ROOTS", "src:tests")
+    monkeypatch.setenv("TREEJCODE_GLOBAL_CONFIG_DIR", str(tmp_path / "global"))
+    config = AppConfig.from_env()
+    assert config.agent.mode == "acceptEdits"
+    assert config.security.sandbox_mode == "enabled"
+    assert config.security.sandbox_explicit
+    assert config.security.sandbox_allow_network
+    assert not config.security.sandbox_seccomp
+    assert config.security.extra_allowed_roots == ("src", "tests")
+    assert config.security.global_config_dir == tmp_path / "global"
+
+
+def test_default_sandbox_is_implicit(isolated_config, monkeypatch):
+    from treejcode.config import AppConfig
+
+    monkeypatch.delenv("TREEJCODE_SANDBOX_MODE")
+    config = AppConfig.from_env()
+    assert config.security.sandbox_mode == "auto_allow"
+    assert not config.security.sandbox_explicit
+    assert not config.security.sandbox_allow_network
+    assert config.security.sandbox_seccomp
