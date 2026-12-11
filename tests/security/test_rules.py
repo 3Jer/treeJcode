@@ -150,3 +150,23 @@ def test_multiple_stores_do_not_lose_simultaneous_local_approvals(policy, monkey
         peer.result(2)
     persisted = RuleStore(ctx.cwd, config)
     assert {rule.rule for rule in persisted.rules} == {"Bash(pwd *)", "Bash(ls *)"}
+
+
+def test_mcp_tool_globs_respect_rule_precedence(policy):
+    from treejcode.security.rules import RuleStore, parse_rule
+
+    _, ctx, config = policy
+    write_rules(
+        config.global_config_dir / "permissions.json",
+        ("mcp__notes__*", "allow"),
+        ("mcp__notes__edit_*", "ask"),
+        ("mcp__notes__edit_locked", "deny"),
+    )
+    rules = RuleStore(ctx.cwd, config)
+    assert rules.match("mcp__notes__read", {}).effect == "allow"
+    assert rules.match("mcp__notes__edit_public", {}).effect == "ask"
+    assert rules.match("mcp__notes__edit_locked", {}).effect == "deny"
+    assert rules.match("mcp__other__edit_locked", {}) is None
+    for rule in ("*", "**", "**(*)"):
+        with pytest.raises(ValueError):
+            parse_rule(rule, "allow")

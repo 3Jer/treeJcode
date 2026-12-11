@@ -198,3 +198,38 @@ async def test_approval_does_not_transfer_to_changed_file_target(policy):
     assert result.is_error and "changed" in result.content
     assert other.read_text() == "different file"
     assert not store.rules
+
+
+async def test_mcp_approval_summarizes_arguments_and_persists_exact_rule(policy):
+    from treejcode.security.engine import PermissionEngine
+    from treejcode.security.middleware import PermissionMiddleware
+    from treejcode.security.rules import RuleStore
+    from treejcode.tools import BaseTool, ToolResult
+
+    registry, ctx, config = policy
+    handler = Decisions("allow_always")
+    handler.release.set()
+    name = "mcp__notes__lookup"
+
+    async def execute(params, ctx):
+        return ToolResult(content=params["query"])
+
+    registry.register(BaseTool(name, "", {}, "command", execute))
+    store = RuleStore(ctx.cwd, config)
+    engine = PermissionEngine(store)
+    tool = registry.get(name)
+    assert engine.evaluate(tool, {}, ctx, "plan", sandbox_auto_allow_active=False).action == "deny"
+
+    registry.add_middleware(PermissionMiddleware(engine, approval_handler=handler))
+    query = "line\nbreak" + "x" * 200
+    assert (await registry.execute(name, {"query": query}, ctx)).content == query
+    (request,) = handler.requests
+    assert request.suggested_rule == name
+    assert request.summary.startswith(f'{name}({{"query": "line\\nbreak')
+    assert "\n" not in request.summary and len(request.summary) <= 120
+    persisted = RuleStore(ctx.cwd, config)
+    assert persisted.match(name, {}).effect == "allow"
+    assert persisted.match("mcp__notes__another", {}) is None
+    assert engine.evaluate(tool, {}, ctx, "plan", sandbox_auto_allow_active=False).action == "allow"
+    assert not (await registry.execute(name, {"query": "again"}, ctx)).is_error
+    assert len(handler.requests) == 1

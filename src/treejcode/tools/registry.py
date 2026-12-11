@@ -14,6 +14,7 @@ _SCHEMA_TYPES = MappingProxyType(
         "boolean": bool,
         "array": list,
         "object": dict,
+        "null": type(None),
     }
 )
 
@@ -107,13 +108,16 @@ def _parameter_error(params: object, schema: dict[str, Any]) -> str | None:
                 return f"unexpected parameter '{key}'."
             continue
         rules = properties[key]
+        if rules is False:
+            return f"unexpected parameter '{key}'."
+        if rules is True:
+            continue
+        if not isinstance(rules, dict):
+            return f"invalid schema for parameter '{key}'."
         kind = rules.get("type")
-        expected = _SCHEMA_TYPES.get(kind)
-        if expected is not None and (
-            not isinstance(value, expected)
-            or (kind in ("integer", "number") and isinstance(value, bool))
-        ):
-            return f"'{key}' must be of type {kind}."
+        kinds = kind if isinstance(kind, list) else (kind,)
+        if not any(_matches_type(value, option) for option in kinds):
+            return f"'{key}' must be of type {' or '.join(map(str, kinds))}."
         if "enum" in rules and not any(
             value == option and isinstance(value, bool) == isinstance(option, bool)
             for option in rules["enum"]
@@ -125,3 +129,11 @@ def _parameter_error(params: object, schema: dict[str, Any]) -> str | None:
             if "maximum" in rules and not value <= rules["maximum"]:
                 return f"'{key}' must be at most {rules['maximum']}."
     return None
+
+
+def _matches_type(value: object, kind: object) -> bool:
+    expected = _SCHEMA_TYPES.get(kind) if isinstance(kind, str) else None
+    return expected is None or (
+        isinstance(value, expected)
+        and not (kind in ("integer", "number") and isinstance(value, bool))
+    )

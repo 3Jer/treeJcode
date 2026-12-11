@@ -125,6 +125,11 @@ class TreeJCodeApp(App[None]):
         status = await self.agent.init_sandbox()
         if status.fallback_reason is not None:
             self._show_notice(status.fallback_reason, style="dim")
+        for server in await self.agent.init_mcp():
+            if server.state == "failed":
+                self._show_notice(
+                    f"MCP server '{server.name}' failed to connect: {server.error}", style="dim"
+                )
         self._update_status(self.agent.conversation.total_usage, "Idle")
         self.query_one(ChatInput).focus()
         self.query_one(ConversationView).follow_latest()

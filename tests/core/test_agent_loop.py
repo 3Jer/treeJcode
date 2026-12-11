@@ -910,3 +910,55 @@ async def test_probed_auto_mode_wraps_bash_even_with_plain_default_registry(tmp_
     (result,) = [event for event in events if event.type == "tool_result"]
     assert not result.is_error and result.content == "sandboxed"
     assert agent.sandbox_status.effective_mode == "auto_allow"
+
+
+async def test_mcp_deferred_tool_is_visible_next_turn_and_uses_permission_pipeline(
+    tmp_path,
+    local_mcp_server,
+):
+    from treejcode.config import MCPSettings
+    from treejcode.mcp.manager import MCPManager
+
+    name = "mcp__notes__lookup"
+    security = SecurityConfig(sandbox_mode="off", global_config_dir=tmp_path / "global")
+    local_mcp_server.with_name("permissions.json").write_text(
+        '{"rules":[{"rule":"mcp__notes__*","effect":"allow"},'
+        '{"rule":"mcp__notes__lookup(*blocked*)","effect":"deny"}]}',
+        encoding="utf-8",
+    )
+    manager = MCPManager(tmp_path, security, MCPSettings(context_window_tokens=1000))
+    try:
+        agent, client = _make_agent(
+            tmp_path,
+            [
+                _tool_turn(_call("search", "ToolSearch", query=f"select:{name}")),
+                _tool_turn(
+                    _call("invalid", name),
+                    _call("deny", name, index=1, query="blocked"),
+                    _call("allow", name, index=2, query="hello"),
+                ),
+                _FOLLOWUP,
+            ],
+            registry=setup_default_tools(ToolRegistry()),
+            security_config=security,
+            mcp_manager=manager,
+        )
+        events = await _run(agent)
+        assert events[-1].finish_reason == "completed"
+        first, second, _ = client.requests
+        assert {schema["name"] for schema in first.tools} >= {"ToolSearch", "ReadFile"}
+        assert name not in {schema["name"] for schema in first.tools}
+        assert "<system-reminder>" in first.messages[0].text_content()
+        assert name in first.messages[0].text_content()
+        assert name in {schema["name"] for schema in second.tools}
+        assert "<system-reminder>" not in second.messages[0].text_content()
+
+        results = {event.tool_use_id: event for event in events if event.type == "tool_result"}
+        assert results["invalid"].is_error and "missing required" in results["invalid"].content
+        assert results["deny"].is_error and "Matched deny rule" in results["deny"].content
+        assert not results["allow"].is_error and results["allow"].content == "fixture reply: hello"
+        await agent.aclose()
+        assert client.closed
+        assert all(status.state == "closed" for status in await agent.init_mcp())
+    finally:
+        await manager.aclose()

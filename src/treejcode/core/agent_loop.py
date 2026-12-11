@@ -7,7 +7,7 @@ from collections.abc import AsyncGenerator, Sequence
 from contextlib import aclosing
 from dataclasses import asdict, replace
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from treejcode.config import AgentConfig, AgentMode
 from treejcode.core._cancellation import Cancellation, RunCancelled, join_tasks
@@ -72,6 +72,10 @@ from treejcode.session.models import (
 from treejcode.tools import Tool, ToolContext, ToolRegistry, ToolResult
 from treejcode.tools.builtins.bash import BashTool
 
+if TYPE_CHECKING:
+    from treejcode.mcp.manager import MCPManager
+    from treejcode.mcp.models import MCPServerStatus
+
 type _StreamItem = StreamEvent | Exception | asyncio.CancelledError | None
 
 
@@ -132,6 +136,7 @@ class AgentLoop:
         approval_handler: ApprovalHandler | None = None,
         sandbox: OsSandbox | None = None,
         interactive_permissions: bool = False,
+        mcp_manager: MCPManager | None = None,
     ) -> None:
         self._client = client
         self._conversation = conversation
@@ -140,10 +145,14 @@ class AgentLoop:
         self._config = config.model_copy() if config is not None else AgentConfig()
         self._os_name = os_name
         self._environment = environment
+        self._mcp_manager = mcp_manager
         if prompt_pipeline is None:
+            providers = [PlanModeReminderProvider(), *(reminder_providers or ())]
+            if mcp_manager is not None:
+                providers.append(mcp_manager.reminder_provider)
             prompt_pipeline = PromptPipeline(
                 base_system_prompt=base_system_prompt,
-                providers=[PlanModeReminderProvider(), *(reminder_providers or ())],
+                providers=providers,
             )
         elif base_system_prompt is not None or reminder_providers is not None:
             raise ValueError("prompt_pipeline cannot be combined with a base prompt or reminders.")
@@ -204,6 +213,11 @@ class AgentLoop:
     async def init_sandbox(self) -> SandboxStatus:
         return await self._sandbox.initialize()
 
+    async def init_mcp(self) -> tuple[MCPServerStatus, ...]:
+        if self._mcp_manager is None:
+            return ()
+        return await self._mcp_manager.initialize(self._registry)
+
     async def set_sandbox_mode(self, mode: SandboxMode) -> SandboxStatus:
         if self._running:
             raise RuntimeError("Cannot change sandbox mode while AgentLoop is running.")
@@ -223,7 +237,11 @@ class AgentLoop:
     async def aclose(self) -> None:
         for pending in self._pending_permissions.values():
             pending.cancel()
-        await self._client.aclose()
+        try:
+            if self._mcp_manager is not None:
+                await self._mcp_manager.aclose()
+        finally:
+            await self._client.aclose()
 
     async def run(
         self, user_message: str, *, cancel_event: asyncio.Event | None = None
@@ -246,6 +264,7 @@ class AgentLoop:
             try:
                 async with Cancellation(cancel_event) as cancellation:
                     await cancellation.wait(self.init_sandbox())
+                    await cancellation.wait(self.init_mcp())
                     for next_iteration in range(1, self._config.max_iterations + 1):
                         cancellation.check()
                         iteration = next_iteration
@@ -351,18 +370,22 @@ class AgentLoop:
             self._environment = await cancellation.wait(
                 collect_environment(self._tool_context.cwd, os_name=self._os_name)
             )
+        if self._mcp_manager is None:
+            tools = self._registry.get_schemas()
+            available_tools = tuple(tool.name for tool in self._registry.list_tools())
+        else:
+            tools = self._mcp_manager.visible_tool_schemas(self._registry)
+            available_tools = self._mcp_manager.visible_tool_names(self._registry)
         prompt = self._prompt_pipeline.assemble(
             environment=self._environment,
             messages=self._conversation.messages,
-            tools=self._registry.get_schemas() or None,
+            tools=tools or None,
             context=PromptContext(
                 cwd=self._tool_context.cwd,
                 mode=self.mode,
                 plan_file=self._config.plan_file,
                 iteration=iteration,
-                available_tools=tuple(
-                    tool.name for tool in self._registry.list_tools(enabled_only=True)
-                ),
+                available_tools=available_tools,
             ),
         )
         previous_usage = self._conversation.total_usage

@@ -20,7 +20,7 @@ from treejcode.security.path_sandbox import (
     resolve_sandbox_path,
 )
 
-_TOOL_NAME = re.compile(r"[A-Za-z0-9_.:-]+")
+_TOOL_NAME = re.compile(r"[A-Za-z0-9_.:*-]+")
 _EFFECTS: tuple[PermissionEffect, ...] = ("deny", "ask", "allow")
 
 
@@ -32,7 +32,7 @@ def parse_rule(rule: str, effect: PermissionEffect) -> PermissionRule:
     """Parse a bare name or a tool name followed by a parenthesized glob."""
     rule = rule.strip()
     name, delimiter, pattern = rule.partition("(")
-    if not _TOOL_NAME.fullmatch(name) or effect not in _EFFECTS:
+    if not _TOOL_NAME.fullmatch(name) or not name.strip("*") or effect not in _EFFECTS:
         raise ValueError(f"Invalid permission rule: {rule!r} ({effect!r})")
     if not delimiter:
         return PermissionRule(name, "*", effect, rule)
@@ -70,7 +70,7 @@ class RuleStore:
         self, tool_name: str, params: dict[str, Any], *, resolved_path: Path | None = None
     ) -> PermissionRule | None:
         """Return the strongest matching effect across all three files."""
-        rules = tuple(rule for rule in self.rules if rule.tool_name == tool_name)
+        rules = tuple(rule for rule in self.rules if fnmatchcase(tool_name, rule.tool_name))
         if not rules:
             return None
         if tool_name == "Bash" and isinstance(command := params.get("command"), str):
