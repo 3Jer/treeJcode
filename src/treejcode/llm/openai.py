@@ -9,9 +9,8 @@ from typing import Any
 
 import httpx
 
-from treejcode.llm._http import HTTPStreamingClient, _decode_object, _error_message
+from treejcode.llm._http import HTTPStreamingClient, _decode_object, stream_error
 from treejcode.llm.base import (
-    ErrorEvent,
     LLMError,
     MessageDoneEvent,
     StreamEvent,
@@ -35,6 +34,7 @@ class OpenAIClient(HTTPStreamingClient):
         system_prompt: str | None,
         messages: Sequence[Message],
         tools: Sequence[dict[str, Any]] | None = None,
+        max_tokens: int | None = None,
     ) -> AsyncGenerator[StreamEvent, None]:
         wire_messages: list[dict[str, Any]] = []
         if system_prompt:
@@ -43,7 +43,7 @@ class OpenAIClient(HTTPStreamingClient):
             wire_messages.extend(_wire_messages(message))
         payload: dict[str, Any] = {
             "model": self.model_name,
-            "max_tokens": self._config.max_tokens,
+            "max_tokens": self.effective_max_tokens(max_tokens),
             "stream": True,
             "stream_options": {"include_usage": True},
             "messages": wire_messages,
@@ -139,7 +139,7 @@ async def _stream_events(response: httpx.Response) -> AsyncGenerator[StreamEvent
 
         chunk = _decode_object(frame.data)
         if chunk.get("error") or frame.event == "error":
-            yield ErrorEvent(message=_error_message(chunk, "OpenAI stream error."))
+            yield stream_error(chunk, "OpenAI stream error.")
             return
 
         choices = chunk.get("choices")
@@ -169,6 +169,9 @@ async def _stream_events(response: httpx.Response) -> AsyncGenerator[StreamEvent
             yield UsageEvent(
                 usage=TokenUsage(
                     input_tokens=usage.get("prompt_tokens", 0),
+                    cache_read_input_tokens=(usage.get("prompt_tokens_details") or {}).get(
+                        "cached_tokens", 0
+                    ),
                     output_tokens=usage.get("completion_tokens", 0),
                 )
             )

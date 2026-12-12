@@ -78,10 +78,7 @@ class ConversationManager:
 
         message = Message(role="assistant", content=blocks).model_copy(deep=True)
         current = usage.model_copy() if usage is not None else TokenUsage()
-        self._total_usage = TokenUsage(
-            input_tokens=self._total_usage.input_tokens + current.input_tokens,
-            output_tokens=self._total_usage.output_tokens + current.output_tokens,
-        )
+        self.record_usage(current)
         self._last_usage = current
         self._messages.append(message)
         return message.model_copy(deep=True)
@@ -102,6 +99,27 @@ class ConversationManager:
             self.commit_assistant_turn(partial_blocks, usage)
         else:
             self._messages.pop()
+
+    def record_usage(self, usage: TokenUsage) -> None:
+        self._total_usage = self._total_usage + usage
+
+    def replace_messages(self, messages: Sequence[Message]) -> tuple[Message, ...]:
+        expected: set[str] = set()
+        for index, message in enumerate(messages):
+            if message.role != ("user" if index % 2 == 0 else "assistant"):
+                raise ValueError("Replacement must alternate roles starting with user.")
+            results = [b.tool_use_id for b in message.content if isinstance(b, ToolResultBlock)]
+            if len(results) != len(expected) or set(results) != expected:
+                raise ValueError("Unmatched tool results.")
+            calls = message.tool_uses()
+            expected = {c.id for c in calls}
+            if len(expected) != len(calls) or (calls and message.role != "assistant"):
+                raise ValueError("Invalid tool calls.")
+        if not messages or expected:
+            raise ValueError("Empty history or pending tool calls.")
+        self._messages = [m.model_copy(deep=True) for m in messages]
+        self._last_usage = TokenUsage()
+        return self.messages
 
     def clear(self) -> None:
         self._messages.clear()

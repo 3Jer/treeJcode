@@ -207,3 +207,21 @@ def test_mcp_settings_from_env(monkeypatch, tmp_path):
         "defer_threshold_ratio": 0.2,
         "allow_project_mcp": False,
     }
+
+
+def test_shared_context_and_compaction_config(monkeypatch):
+    from treejcode.config import AppConfig, MCPSettings
+
+    monkeypatch.setenv("TREEJCODE_CONTEXT_WINDOW", "32000")
+    monkeypatch.setenv("TREEJCODE_PROMPT_CACHING", "false")
+    monkeypatch.setenv("TREEJCODE_COMPACT_MAX_FAILURES", "4")
+    config = AppConfig.from_env()
+    assert config.llm.context_window_tokens == config.mcp.context_window_tokens == 32000
+    assert not config.llm.prompt_caching and config.compaction.max_consecutive_failures == 4
+    assert AppConfig(llm=config.llm).mcp.context_window_tokens == 32000
+    assert (
+        AppConfig(
+            llm=config.llm, mcp=MCPSettings(context_window_tokens=4000)
+        ).mcp.context_window_tokens
+        == 4000
+    )

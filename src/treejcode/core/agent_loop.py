@@ -8,12 +8,27 @@ from contextlib import aclosing
 from dataclasses import asdict, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
-from treejcode.config import AgentConfig, AgentMode
+from treejcode.config import AgentConfig, AgentMode, CompactionConfig
 from treejcode.core._cancellation import Cancellation, RunCancelled, join_tasks
+from treejcode.core.compaction import (
+    CompactionResult,
+    ContextCompactor,
+    PostCompactAttachmentProvider,
+)
+from treejcode.core.compaction.spill import (
+    enforce_turn_result_budget,
+    spill_root,
+    spill_single_result,
+)
+from treejcode.core.compaction.tokens import estimate_message_tokens
 from treejcode.core.events import (
     AgentErrorEvent,
     AgentEvent,
+    CompactionCompleteEvent,
+    CompactionFailedEvent,
+    CompactionStartEvent,
     FinishReason,
     LoopCompleteEvent,
     PermissionRequestEvent,
@@ -65,7 +80,6 @@ from treejcode.session.models import (
     Message,
     TextBlock,
     ThinkingBlock,
-    TokenUsage,
     ToolResultBlock,
     ToolUseBlock,
 )
@@ -83,6 +97,7 @@ class _ResponseError(RuntimeError):
     def __init__(self, event: ErrorEvent) -> None:
         super().__init__(event.message)
         self.status_code = event.status_code
+        self.error_code = event.error_code
 
 
 class _EventApprovalHandler:
@@ -137,7 +152,26 @@ class AgentLoop:
         sandbox: OsSandbox | None = None,
         interactive_permissions: bool = False,
         mcp_manager: MCPManager | None = None,
+        compaction_config: CompactionConfig | None = None,
+        context_window_tokens: int = 200_000,
+        attachment_providers: Sequence[PostCompactAttachmentProvider] | None = None,
+        session_id: str | None = None,
     ) -> None:
+        self._session_id = session_id or uuid4().hex[:12]
+        settings = (compaction_config or CompactionConfig()).model_copy()
+        if settings.spill_dir is not None:
+            settings.spill_dir = tool_context.cwd / settings.spill_dir
+        self._compactor = ContextCompactor(
+            client,
+            conversation,
+            cwd=tool_context.cwd,
+            config=settings,
+            context_window_tokens=context_window_tokens,
+            attachment_providers=attachment_providers,
+        )
+        self._estimated_tokens = self._compactor.token_tracker.estimate_current_tokens(
+            conversation.messages
+        )
         self._client = client
         self._conversation = conversation
         self._registry = registry
@@ -194,6 +228,36 @@ class AgentLoop:
     @property
     def is_running(self) -> bool:
         return self._running
+
+    @property
+    def context_window_tokens(self) -> int:
+        return self._compactor.thresholds.context_window
+
+    @property
+    def estimated_context_tokens(self) -> int:
+        return self._estimated_tokens
+
+    @property
+    def compaction_circuit_open(self) -> bool:
+        return self._compactor.circuit_open
+
+    async def compact(
+        self, *, instructions: str | None = None, cancel_event: asyncio.Event | None = None
+    ) -> CompactionResult:
+        if self._running:
+            raise RuntimeError("AgentLoop is already running.")
+        self._running = True
+        try:
+            async with Cancellation(cancel_event) as cancellation:
+                cancellation.check()
+                prompt = await self._assemble_prompt(0, cancellation)
+                result = await self._compactor.compact(
+                    prompt, "manual", cancellation, instructions=instructions
+                )
+                self._estimated_tokens = result.tokens_after
+                return result
+        finally:
+            self._running = False
 
     def set_mode(self, mode: AgentMode) -> None:
         if self._running:
@@ -268,11 +332,40 @@ class AgentLoop:
                     for next_iteration in range(1, self._config.max_iterations + 1):
                         cancellation.check()
                         iteration = next_iteration
-                        async with aclosing(
-                            self._stream_turn(accumulator, iteration, cancellation)
-                        ) as stream:
-                            async for event in stream:
-                                yield event
+                        prompt = await self._assemble_prompt(iteration, cancellation)
+                        trigger = self._compactor.trigger_for(prompt)
+                        for attempt in range(2):
+                            if trigger:
+                                yield CompactionStartEvent(
+                                    trigger=trigger,
+                                    tokens_before=self._estimated_tokens,
+                                    context_window=self.context_window_tokens,
+                                    iteration=iteration,
+                                )
+                                result = await self._compactor.compact(
+                                    prompt, trigger, cancellation
+                                )
+                                self._estimated_tokens = result.tokens_after
+                                if result.status == "completed":
+                                    prompt = await self._assemble_prompt(iteration, cancellation)
+                                yield self._compaction_event(result, iteration)
+                            try:
+                                async with aclosing(
+                                    self._stream_turn(prompt, accumulator, iteration, cancellation)
+                                ) as stream:
+                                    async for event in stream:
+                                        yield event
+                                break
+                            except _ResponseError as exc:
+                                if (
+                                    attempt
+                                    or exc.error_code != "prompt_too_long"
+                                    or not self._compactor.config.enabled
+                                ):
+                                    raise
+                                accumulator = StreamTurnAccumulator()
+                                pending = accumulator
+                                trigger = "emergency"
 
                         blocks = accumulator.blocks
                         stop_reason = accumulator.stop_reason
@@ -293,6 +386,12 @@ class AgentLoop:
                                 blocks, accumulator.usage
                             )
 
+                        self._compactor.token_tracker.record_api_usage(
+                            accumulator.usage, len(prompt.messages)
+                        )
+                        self._estimated_tokens = self._compactor.estimate(
+                            prompt
+                        ) + estimate_message_tokens(assistant)
                         pending = None
                         tool_uses = assistant.tool_uses()
                         text = assistant.text_content()
@@ -329,16 +428,22 @@ class AgentLoop:
                                 iteration=iteration,
                                 results=results,
                                 authorize=partial(
-                                    self._authorize_tool, handler=handler, policy_error=policy_error
+                                    self._process_tool, handler=handler, policy_error=policy_error
                                 ),
                                 events=tool_queue,
                             )
                         ) as tool_events:
                             async for event in tool_events:
                                 yield event
-                        self._conversation.add_tool_results(
-                            [results[call.id] for call in tool_uses]
+                        ordered = await cancellation.wait(
+                            enforce_turn_result_budget(
+                                [results[call.id] for call in tool_uses],
+                                {call.id: call.name for call in tool_uses},
+                                config=self._compactor.config,
+                                session_id=self._session_id,
+                            )
                         )
+                        self._conversation.add_tool_results(ordered)
                         tool_uses = []
                         results.clear()
                         accumulator = StreamTurnAccumulator()
@@ -363,9 +468,29 @@ class AgentLoop:
         finally:
             self._running = False
 
-    async def _stream_turn(
-        self, accumulator: StreamTurnAccumulator, iteration: int, cancellation: Cancellation
-    ) -> AsyncGenerator[ThinkingDeltaAgentEvent | TextDeltaAgentEvent | UsageAgentEvent, None]:
+    def _compaction_event(
+        self, result: CompactionResult, iteration: int
+    ) -> CompactionCompleteEvent | CompactionFailedEvent:
+        if result.strategy is None:
+            return CompactionFailedEvent(
+                trigger=result.trigger,
+                reason=result.reason or "No older history to compact.",
+                consecutive_failures=self._compactor.consecutive_failures,
+                circuit_open=self.compaction_circuit_open,
+                iteration=iteration,
+            )
+        return CompactionCompleteEvent(
+            trigger=result.trigger,
+            strategy=result.strategy,
+            tokens_before=result.tokens_before,
+            tokens_after=self._estimated_tokens,
+            messages_before=result.messages_before,
+            messages_after=result.messages_after,
+            reinjected_files=result.reinjected_files,
+            iteration=iteration,
+        )
+
+    async def _assemble_prompt(self, iteration: int, cancellation: Cancellation) -> AssembledPrompt:
         if self._environment is None:
             self._environment = await cancellation.wait(
                 collect_environment(self._tool_context.cwd, os_name=self._os_name)
@@ -388,6 +513,16 @@ class AgentLoop:
                 available_tools=available_tools,
             ),
         )
+        self._estimated_tokens = self._compactor.estimate(prompt)
+        return prompt
+
+    async def _stream_turn(
+        self,
+        prompt: AssembledPrompt,
+        accumulator: StreamTurnAccumulator,
+        iteration: int,
+        cancellation: Cancellation,
+    ) -> AsyncGenerator[ThinkingDeltaAgentEvent | TextDeltaAgentEvent | UsageAgentEvent, None]:
         previous_usage = self._conversation.total_usage
         demand = asyncio.Event()
         closing = asyncio.Event()
@@ -414,11 +549,7 @@ class AgentLoop:
                         turn_usage = accumulator.usage
                         yield UsageAgentEvent(
                             turn_usage=turn_usage,
-                            total_usage=TokenUsage(
-                                input_tokens=previous_usage.input_tokens + turn_usage.input_tokens,
-                                output_tokens=previous_usage.output_tokens
-                                + turn_usage.output_tokens,
-                            ),
+                            total_usage=previous_usage + turn_usage,
                             iteration=iteration,
                         )
                     case ErrorEvent():
@@ -483,6 +614,27 @@ class AgentLoop:
             )
         return None
 
+    async def _process_tool(
+        self,
+        call: ToolUseBlock,
+        execute: TimedExecution,
+        *,
+        handler: ApprovalHandler | None,
+        policy_error: str | None,
+    ) -> ToolResult:
+        result = await self._authorize_tool(
+            call, execute, handler=handler, policy_error=policy_error
+        )
+        config = self._compactor.config
+        spill = await spill_single_result(
+            call.name,
+            result.content,
+            config=config,
+            session_id=self._session_id,
+            tool_use_id=call.id,
+        )
+        return result.model_copy(update={"content": spill.content})
+
     async def _authorize_tool(
         self,
         call: ToolUseBlock,
@@ -508,7 +660,22 @@ class AgentLoop:
         async def approved(
             approved_tool: Tool, params: dict[str, Any], context: ToolContext
         ) -> ToolResult:
-            return await execute(partial(self._execute_registered, approved_tool, params, context))
+            result = await execute(
+                partial(self._execute_registered, approved_tool, params, context)
+            )
+            if not result.is_error and approved_tool.name in ("ReadFile", "WriteFile", "EditFile"):
+
+                def record() -> None:
+                    self._compactor.file_tracker.record_tool_access(
+                        approved_tool.name,
+                        params,
+                        context,
+                        is_error=False,
+                        spill_root=spill_root(self._compactor.config),
+                    )
+
+                await asyncio.to_thread(record)
+            return result
 
         return await self._permissions(
             tool,

@@ -13,6 +13,9 @@ from treejcode.core import (
     AgentErrorEvent,
     AgentEvent,
     AgentLoop,
+    CompactionCompleteEvent,
+    CompactionFailedEvent,
+    CompactionStartEvent,
     LoopCompleteEvent,
     PermissionRequestEvent,
     TextDeltaAgentEvent,
@@ -192,6 +195,27 @@ class TreeJCodeApp(App[None]):
                 if event.iteration > reply.iteration:
                     self._start_iteration(reply, event.iteration)
                 reply.usage = event.total_usage
+            case CompactionStartEvent():
+                if event.trigger == "emergency" and event.iteration == reply.iteration:
+                    if reply.view is not None:
+                        reply.view.remove()
+                    self._start_iteration(reply, event.iteration)
+                reply.state = "Compacting..."
+                self._show_notice(f"[Compacting context ({event.trigger})...]", style="dim")
+            case CompactionCompleteEvent():
+                reply.state = "Thinking..."
+                reply.usage = self.agent.conversation.total_usage
+                self._show_notice(
+                    f"[Context compacted ({event.trigger}/{event.strategy}): "
+                    f"{event.tokens_before:,} → {event.tokens_after:,} est. tokens | "
+                    f"{event.messages_before} → {event.messages_after} msgs | "
+                    f"{len(event.reinjected_files)} files re-injected]",
+                    style="dim",
+                )
+            case CompactionFailedEvent():
+                reply.state = "Thinking..."
+                paused = " Compact paused." if event.circuit_open else ""
+                self._show_notice(f"[Compaction failed: {event.reason}{paused}]", style="yellow")
             case AgentErrorEvent():
                 status = f" ({event.status_code})" if event.status_code is not None else ""
                 self._show_notice(f"[Error]{status} {event.message}")
@@ -296,7 +320,13 @@ class TreeJCodeApp(App[None]):
 
     def _update_status(self, usage: TokenUsage, state: ChatState) -> None:
         self.query_one(StatusBar).set_status(
-            usage, state, mode=self.agent.mode, sandbox=self.agent.sandbox_status.effective_mode
+            usage,
+            state,
+            mode=self.agent.mode,
+            sandbox=self.agent.sandbox_status.effective_mode,
+            context_tokens=self.agent.estimated_context_tokens,
+            context_window=self.agent.context_window_tokens,
+            compaction_circuit_open=self.agent.compaction_circuit_open,
         )
 
     def action_cancel_turn(self) -> None:

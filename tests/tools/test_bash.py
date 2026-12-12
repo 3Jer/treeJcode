@@ -90,10 +90,10 @@ async def test_bash_cancellation_kills_entire_process_group(tmp_path, bash, back
 
 
 async def test_bash_truncates_large_output(bash):
-    code = "print('head' + 'x' * 31_000 + 'tail')"
+    code = "print('head' + 'x' * 501_000 + 'tail')"
     result = await bash(f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}")
     assert not result.is_error
-    assert len(result.content) <= 30_000
+    assert len(result.content) <= 500_000
     assert "truncated" in result.content.lower() and result.content.endswith("tail")
     assert result.metadata["truncated"] is True
 
@@ -190,3 +190,9 @@ async def test_wrapper_failure_is_a_tool_error(tmp_path):
         {"command": "true"}, ToolContext(tmp_path)
     )
     assert result.is_error and result.content == "Linux sandbox unavailable"
+
+
+async def test_bash_preserves_large_log(bash):
+    code = "print('head'+'x'*31000)"
+    result = await bash(f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}")
+    assert result.content.startswith("head") and not result.metadata["truncated"]

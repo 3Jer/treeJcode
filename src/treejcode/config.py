@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import Literal, Self
 
 from dotenv.main import DotEnv
@@ -12,6 +13,8 @@ from treejcode.security.models import PermissionMode, SecurityConfig
 
 _PROVIDER_MODELS = {"anthropic": "claude-sonnet-4-6", "openai": "gpt-4o"}
 _ENV_FIELDS = {
+    "context_window_tokens": "TREEJCODE_CONTEXT_WINDOW",
+    "prompt_caching": "TREEJCODE_PROMPT_CACHING",
     "provider": "TREEJCODE_PROVIDER",
     "model": "TREEJCODE_MODEL",
     "base_url": "TREEJCODE_BASE_URL",
@@ -56,6 +59,8 @@ class LLMConfig(BaseModel):
     model: str = Field(default_factory=lambda data: _PROVIDER_MODELS[data["provider"]])
     base_url: str = Field(default_factory=lambda data: f"https://api.{data['provider']}.com")
     api_key: str = Field(default="", repr=False)
+    context_window_tokens: int = Field(default=200_000, ge=1000)
+    prompt_caching: bool = True
     max_tokens: int = 4096
     thinking_enabled: bool = False
     thinking_budget: int = 2048
@@ -116,11 +121,53 @@ class MCPSettings(BaseModel):
     allow_project_mcp: bool = True
 
 
+_COMPACTION_ENV_FIELDS = {
+    "enabled": "TREEJCODE_COMPACTION_ENABLED",
+    "spill_enabled": "TREEJCODE_SPILL_ENABLED",
+    "spill_dir": "TREEJCODE_SPILL_DIR",
+    "single_result_max_chars": "TREEJCODE_SPILL_SINGLE_MAX_CHARS",
+    "turn_results_max_chars": "TREEJCODE_SPILL_TURN_MAX_CHARS",
+    "summary_output_reserve": "TREEJCODE_COMPACT_SUMMARY_RESERVE",
+    "safety_buffer_tokens": "TREEJCODE_COMPACT_SAFETY_BUFFER",
+    "force_buffer_tokens": "TREEJCODE_COMPACT_FORCE_BUFFER",
+    "keep_recent_tokens": "TREEJCODE_COMPACT_KEEP_RECENT_TOKENS",
+    "max_consecutive_failures": "TREEJCODE_COMPACT_MAX_FAILURES",
+}
+
+
+class CompactionConfig(BaseModel):
+    enabled: bool = True
+    spill_enabled: bool = True
+    spill_dir: Path | None = None
+    single_result_max_chars: int = Field(default=50_000, ge=2_000)
+    turn_results_max_chars: int = Field(default=200_000, ge=4_000)
+    preview_head_chars: int = Field(default=2_000, ge=200)
+    preview_tail_chars: int = Field(default=1_000, ge=200)
+    summary_output_reserve: int = Field(default=20_000, ge=512)
+    safety_buffer_tokens: int = Field(default=13_000, ge=256)
+    force_buffer_tokens: int = Field(default=3_000, ge=128)
+    keep_recent_tokens: int = Field(default=20_000, ge=512)
+    max_consecutive_failures: int = Field(default=3, ge=1)
+    reinject_max_files: int = Field(default=5, ge=0)
+    reinject_file_max_tokens: int = Field(default=5_000, ge=256)
+    reinject_total_max_tokens: int = Field(default=25_000, ge=512)
+
+
 class AppConfig(BaseModel):
     llm: LLMConfig
     agent: AgentConfig = Field(default_factory=AgentConfig)
     security: SecurityConfig = Field(default_factory=SecurityConfig)
     mcp: MCPSettings = Field(default_factory=MCPSettings)
+
+    compaction: CompactionConfig = Field(default_factory=CompactionConfig)
+
+    @model_validator(mode="after")
+    def align_windows(self) -> Self:
+        if "context_window_tokens" not in self.mcp.model_fields_set:
+            self.mcp = self.mcp.model_copy(
+                update={"context_window_tokens": self.llm.context_window_tokens}
+            )
+        return self
 
     @classmethod
     def from_env(cls) -> Self:
@@ -141,6 +188,13 @@ class AppConfig(BaseModel):
             field: settings[key] for field, key in _SECURITY_ENV_FIELDS.items() if key in settings
         }
         return cls(
+            compaction=CompactionConfig.model_validate(
+                {
+                    field: settings[key]
+                    for field, key in _COMPACTION_ENV_FIELDS.items()
+                    if key in settings
+                }
+            ),
             llm=LLMConfig.model_validate(values),
             agent=AgentConfig.model_validate(agent_values),
             mcp=MCPSettings.model_validate(

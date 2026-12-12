@@ -60,5 +60,10 @@ async def test_anthropic_followup_serializes_interrupted_thinking_history(tmp_pa
     assert requests[1] == [
         {"role": "user", "content": [{"type": "text", "text": "Think about this"}]},
         {"role": "assistant", "content": [{"type": "text", "text": "[Response interrupted]"}]},
-        {"role": "user", "content": [{"type": "text", "text": "Follow up"}]},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Follow up", "cache_control": {"type": "ephemeral"}}
+            ],
+        },
     ]

@@ -10,7 +10,7 @@ from typing import Any
 
 from treejcode.tools.base import BaseTool, CommandWrapper, PreparedCommand, ToolContext, ToolResult
 
-_OUTPUT_LIMIT = 30_000
+_OUTPUT_LIMIT = 500_000
 _TRUNCATION_NOTICE = "[Output truncated. Showing the tail.]\n"
 _PIPE_DRAIN_SECONDS = 0.25
 
@@ -45,7 +45,7 @@ def create_bash(
             "for reads, edits, and searches instead of cat, sed, find, and grep. "
             "Shell state such as cd does not persist between calls. "
             "Standard output and error are captured; long output "
-            "is truncated to the last 30,000 characters, and a timeout kills the process group. "
+            "is truncated to the last 500,000 characters, and a timeout kills the process group. "
             "Supply command as a shell string and timeout_ms in milliseconds (100 to 600,000, "
             f"default {default_timeout_ms})."
         ),

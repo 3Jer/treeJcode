@@ -962,3 +962,131 @@ async def test_mcp_deferred_tool_is_visible_next_turn_and_uses_permission_pipeli
         assert all(status.state == "closed" for status in await agent.init_mcp())
     finally:
         await manager.aclose()
+
+
+async def test_auto_compact_between_tool_turns(tmp_path):
+    from treejcode.config import CompactionConfig
+
+    first = UsageEvent(usage=TokenUsage(input_tokens=168000, cache_read_input_tokens=4))
+    second = UsageEvent(usage=TokenUsage(input_tokens=42, cache_creation_input_tokens=2))
+    agent, client = _make_agent(
+        tmp_path,
+        [[first, *_tool_turn(_call("a"))], [second, *_FOLLOWUP], _FOLLOWUP],
+        compaction_config=CompactionConfig(keep_recent_tokens=512),
+    )
+    events = await _run(agent, "q" * 3000)
+    assert [e.type for e in events if e.type.startswith("compaction")] == [
+        "compaction_start",
+        "compaction_complete",
+    ]
+    assert events[-1].finish_reason == "completed" and events[-1].iterations == 2
+    assert events[-1].total_usage == TokenUsage(
+        input_tokens=168042, cache_read_input_tokens=4, cache_creation_input_tokens=2
+    )
+    assert events[0].total_usage.cache_read_input_tokens == 4
+    assert client.requests[1].max_tokens == 20000 and agent.estimated_context_tokens < 10000
+    assert client.requests[2].messages[-2].tool_uses()[0].id == "a"
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_emergency_once(tmp_path, fails):
+    error = ErrorEvent(message="overflow", error_code="prompt_too_long")
+    agent, client = _make_agent(
+        tmp_path,
+        [[TextDeltaEvent(delta="discard"), error], _FOLLOWUP, [error] if fails else _FOLLOWUP],
+    )
+    events = await _run(agent)
+    assert len(client.requests) == 3 and client.requests[1].tools is None
+    assert [e.trigger for e in events if e.type == "compaction_start"] == ["emergency"]
+    assert events[-1].finish_reason == ("error" if fails else "completed")
+    if fails:
+        assert events[-2].type == "error"
+    else:
+        assert agent.conversation.messages[-1].text_content() == "Follow-up answer"
+
+
+async def test_manual_and_spill(tmp_path):
+    from treejcode.config import CompactionConfig
+
+    registry = ToolRegistry()
+
+    async def tool(params, ctx):
+        return ToolResult(content="log" * 20000)
+
+    _register(registry, tool)
+    agent, client = _make_agent(
+        tmp_path,
+        [_tool_turn(_call("log")), _FOLLOWUP, _FOLLOWUP],
+        registry=registry,
+        session_id="s",
+        compaction_config=CompactionConfig(keep_recent_tokens=512, spill_dir=tmp_path),
+    )
+    async with aclosing(agent.run("hi")) as stream:
+        await anext(stream)
+        with pytest.raises(RuntimeError):
+            await agent.compact()
+        events = [e async for e in stream]
+    assert next(e for e in events if e.type == "tool_result").content.startswith(
+        "<persisted-output>"
+    )
+    assert (tmp_path / "s/log.txt").read_text() == "log" * 20000
+    assert (await agent.compact(instructions="focus")).status == "completed"
+    assert "focus" in client.requests[-1].messages[-1].text_content()
+    assert agent.conversation.messages[-1].role == "assistant"
+
+
+async def test_auto_skip_is_not_a_failure(tmp_path):
+    agent, client = _make_agent(
+        tmp_path, [[UsageEvent(usage=TokenUsage(input_tokens=168000)), *_FOLLOWUP], _FOLLOWUP]
+    )
+    await _run(agent)
+    events = await _run(agent)
+    assert events[-1].finish_reason == "completed"
+    assert not any(e.type.startswith("compaction") for e in events)
+    assert len(client.requests) == 2
+
+
+async def test_read_file_reinjected_after_compaction(tmp_path):
+    from treejcode.config import CompactionConfig
+
+    (tmp_path / "notes").write_text("x" * 3000)
+    agent, client = _make_agent(
+        tmp_path,
+        [_tool_turn(_call("read", "ReadFile", path="notes")), _FOLLOWUP, _FOLLOWUP],
+        registry=setup_default_tools(ToolRegistry()),
+        compaction_config=CompactionConfig(keep_recent_tokens=512),
+    )
+    await _run(agent)
+    result = await agent.compact()
+    assert result.reinjected_files == (str(tmp_path / "notes"),)
+    opening = agent.conversation.messages[0]
+    assert len(opening.content) == 2 and "<post-compact-context>" in opening.content[1].text
+
+
+async def test_reinjection_uses_approved_target(tmp_path):
+    from treejcode.config import CompactionConfig
+
+    allowed = tmp_path / "allowed"
+    allowed.write_text("allowed content")
+    other = tmp_path / "other"
+    other.write_text("other content")
+    link = tmp_path / "link"
+    link.symlink_to(allowed)
+    registry = ToolRegistry()
+
+    async def read(params, ctx):
+        link.unlink()
+        link.symlink_to(other)
+        return ToolResult(content="x" * 3000)
+
+    _register(registry, read, name="ReadFile")
+    agent, client = _make_agent(
+        tmp_path,
+        [_tool_turn(_call("read", "ReadFile", path="link")), _FOLLOWUP, _FOLLOWUP],
+        registry=registry,
+        compaction_config=CompactionConfig(keep_recent_tokens=512),
+    )
+    await _run(agent)
+    result = await agent.compact()
+    assert result.reinjected_files == (str(allowed),)
+    assert "other content" not in agent.conversation.messages[0].text_content()

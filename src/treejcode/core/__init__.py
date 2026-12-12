@@ -1,9 +1,27 @@
 """Provider-independent agent orchestration."""
 
 from treejcode.core.agent_loop import AgentLoop
+from treejcode.core.compaction import (
+    CompactAttachment,
+    CompactionOutcome,
+    CompactionResult,
+    ContextCompactor,
+    ContextTokenTracker,
+    FileAccessTracker,
+    PostCompactAttachmentProvider,
+    PostCompactContext,
+    RecentFilesAttachmentProvider,
+    TokenThresholds,
+    compute_thresholds,
+)
 from treejcode.core.events import (
     AgentErrorEvent,
     AgentEvent,
+    CompactionCompleteEvent,
+    CompactionFailedEvent,
+    CompactionStartEvent,
+    CompactionStrategy,
+    CompactionTrigger,
     FinishReason,
     LoopCompleteEvent,
     PermissionRequestEvent,
@@ -25,6 +43,22 @@ from treejcode.core.prompt import (
 )
 
 __all__ = [
+    "CompactionStartEvent",
+    "CompactionCompleteEvent",
+    "CompactionFailedEvent",
+    "CompactionTrigger",
+    "CompactionStrategy",
+    "ContextCompactor",
+    "CompactionResult",
+    "CompactionOutcome",
+    "PostCompactAttachmentProvider",
+    "PostCompactContext",
+    "CompactAttachment",
+    "RecentFilesAttachmentProvider",
+    "ContextTokenTracker",
+    "TokenThresholds",
+    "FileAccessTracker",
+    "compute_thresholds",
     "AgentErrorEvent",
     "AgentEvent",
     "AgentLoop",

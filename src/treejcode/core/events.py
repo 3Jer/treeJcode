@@ -83,6 +83,39 @@ class LoopCompleteEvent(BaseModel):
     total_usage: TokenUsage
 
 
+type CompactionTrigger = Literal["auto", "force", "emergency", "manual"]
+type CompactionStrategy = Literal["llm_summary", "deterministic_trim"]
+
+
+class CompactionStartEvent(BaseModel):
+    type: Literal["compaction_start"] = "compaction_start"
+    trigger: CompactionTrigger
+    tokens_before: int
+    context_window: int
+    iteration: int = 0
+
+
+class CompactionCompleteEvent(BaseModel):
+    type: Literal["compaction_complete"] = "compaction_complete"
+    trigger: CompactionTrigger
+    strategy: CompactionStrategy
+    tokens_before: int
+    tokens_after: int
+    messages_before: int
+    messages_after: int
+    reinjected_files: tuple[str, ...] = ()
+    iteration: int = 0
+
+
+class CompactionFailedEvent(BaseModel):
+    type: Literal["compaction_failed"] = "compaction_failed"
+    trigger: CompactionTrigger
+    reason: str
+    consecutive_failures: int
+    circuit_open: bool
+    iteration: int = 0
+
+
 type AgentEvent = (
     ThinkingDeltaAgentEvent
     | TextDeltaAgentEvent
@@ -92,5 +125,8 @@ type AgentEvent = (
     | UsageAgentEvent
     | TurnCompleteEvent
     | AgentErrorEvent
+    | CompactionStartEvent
+    | CompactionCompleteEvent
+    | CompactionFailedEvent
     | LoopCompleteEvent
 )
