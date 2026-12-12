@@ -599,3 +599,62 @@ async def test_mcp_startup_shows_dim_failure_and_keeps_healthy_tools(tmp_path, l
             assert [schema["name"] for schema in client.requests[0].tools] == ["mcp__notes__lookup"]
     finally:
         await manager.aclose()
+
+
+@pytest.mark.parametrize("fails", [True, False])
+async def test_context_meter_and_compaction_notices(tmp_path, fails):
+    from treejcode.config import CompactionConfig
+    from treejcode.ui.app import TreeJCodeApp
+
+    done = MessageDoneEvent()
+    summary = [ErrorEvent(message="offline")] if fails else [TextDeltaEvent(delta="summary"), done]
+    client = FakeLLMClient(
+        [
+            [
+                UsageEvent(usage=TokenUsage(input_tokens=168000)),
+                TextDeltaEvent(delta="answer"),
+                done,
+            ],
+            summary,
+            [TextDeltaEvent(delta="ok"), done],
+        ]
+    )
+    agent = _agent(
+        client,
+        tmp_path,
+        compaction_config=CompactionConfig(max_consecutive_failures=1, keep_recent_tokens=512),
+    )
+    async with TreeJCodeApp(agent).run_test() as pilot:
+        await _send(pilot, "q" * 2100)
+        await pilot.pause()
+        assert "Ctx: 84%" in _status(pilot)
+        await _send(pilot, "next")
+        await pilot.pause()
+        assert "Compacting" in _transcript(pilot)
+        if fails:
+            assert "Compact paused" in _status(pilot) and "offline" in _transcript(pilot)
+        else:
+            assert "Context compacted (auto/llm_summary)" in _transcript(pilot)
+            assert "Ctx: 84%" not in _status(pilot)
+
+
+async def test_retry_replaces_partial_view(tmp_path):
+    from treejcode.ui.app import TreeJCodeApp
+
+    done = MessageDoneEvent()
+    client = FakeLLMClient(
+        [
+            [
+                TextDeltaEvent(delta="discard"),
+                ErrorEvent(message="overflow", error_code="prompt_too_long"),
+            ],
+            [TextDeltaEvent(delta="handoff"), done],
+            [TextDeltaEvent(delta="answer"), done],
+        ]
+    )
+    async with TreeJCodeApp(_agent(client, tmp_path)).run_test() as pilot:
+        await _send(pilot, "question")
+        await pilot.pause()
+        text = _transcript(pilot)
+        assert "discard" not in text
+        assert text.index("Context compacted") < text.index("answer")

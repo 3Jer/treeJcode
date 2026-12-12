@@ -33,7 +33,7 @@ async def test_anthropic_tool_schemas_and_history(tool_chat, tool_schema):
         tools=[tool_schema],
         messages=[Message(role="assistant", content=[call]), Message.tool_results([result])],
     )
-    assert payload["tools"] == [tool_schema]
+    assert payload["tools"] == [{**tool_schema, "cache_control": {"type": "ephemeral"}}]
     assert payload["messages"] == [
         {
             "role": "assistant",
@@ -46,6 +46,7 @@ async def test_anthropic_tool_schemas_and_history(tool_chat, tool_schema):
             "content": [
                 {
                     "type": "tool_result",
+                    "cache_control": {"type": "ephemeral"},
                     "tool_use_id": "call-1",
                     "content": "failed",
                     "is_error": True,
@@ -78,7 +79,9 @@ async def test_anthropic_keeps_reminders_in_discrete_blocks(tool_chat):
             ),
         ],
     )
-    assert payload["system"] == "Static instructions"
+    assert payload["system"] == [
+        {"type": "text", "text": "Static instructions", "cache_control": {"type": "ephemeral"}}
+    ]
     first, assistant, last = payload["messages"]
     assert first == {
         "role": "user",
@@ -98,7 +101,7 @@ async def test_anthropic_keeps_reminders_in_discrete_blocks(tool_chat):
                 "content": "Contents",
                 "is_error": False,
             },
-            {"type": "text", "text": suffix},
+            {"type": "text", "text": suffix, "cache_control": {"type": "ephemeral"}},
         ],
     }
 

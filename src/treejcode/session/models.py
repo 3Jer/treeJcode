@@ -68,7 +68,18 @@ class Message(BaseModel):
 class TokenUsage(BaseModel):
     input_tokens: int = 0
     output_tokens: int = 0
+    cache_read_input_tokens: int = 0
+    cache_creation_input_tokens: int = 0
 
     @property
     def total_tokens(self) -> int:
         return self.input_tokens + self.output_tokens
+
+    @property
+    def context_tokens(self) -> int:
+        return self.input_tokens
+
+    def __add__(self, other: Self) -> Self:
+        return type(self)(
+            **{key: value + getattr(other, key) for key, value in self.model_dump().items()}
+        )

@@ -186,13 +186,25 @@ class StatusBar(Static):
         self.set_status(usage, "Idle", mode=mode, sandbox=sandbox)
 
     def set_status(
-        self, usage: TokenUsage, state: ChatState, *, mode: AgentMode, sandbox: SandboxMode = "off"
+        self,
+        usage: TokenUsage,
+        state: ChatState,
+        *,
+        mode: AgentMode,
+        sandbox: SandboxMode = "off",
+        context_tokens: int = 0,
+        context_window: int = 0,
+        compaction_circuit_open: bool = False,
     ) -> None:
         self._mode_label = f"Mode: {_MODE_LABELS[mode]} | Sandbox: {SANDBOX_LABELS[sandbox]}"
         self._tokens = (
             f"Tokens: {usage.input_tokens} in / {usage.output_tokens} out "
             f"(Total: {usage.total_tokens})"
         )
+        if context_window > 0:
+            self._mode_label += f" | Ctx: {context_tokens / context_window:.0%}"
+            if compaction_circuit_open:
+                self._mode_label += " [Compact paused]"
         self._state = f"State: {state}"
         self.update(self._status_text(0))
 

@@ -10,7 +10,7 @@ from typing import Any
 import httpx
 
 from treejcode.config import LLMConfig
-from treejcode.llm.base import ErrorEvent, LLMError, MessageDoneEvent, StreamEvent
+from treejcode.llm.base import ErrorCode, ErrorEvent, LLMError, MessageDoneEvent, StreamEvent
 
 
 class HTTPStreamingClient:
@@ -30,6 +30,21 @@ class HTTPStreamingClient:
     @property
     def model_name(self) -> str:
         return self._config.model
+
+    @property
+    def thinking_enabled(self) -> bool:
+        return self._config.thinking_enabled
+
+    @property
+    def thinking_budget(self) -> int:
+        return self._config.thinking_budget
+
+    def effective_max_tokens(self, max_tokens: int | None) -> int:
+        if max_tokens is None:
+            return self._config.max_tokens
+        if self._config.provider == "anthropic" and self.thinking_enabled:
+            return max(max_tokens, self.thinking_budget + 1024)
+        return max_tokens
 
     async def aclose(self) -> None:
         await self._http.aclose()
@@ -62,9 +77,15 @@ class HTTPStreamingClient:
                 else:
                     await response.aread()
                     message = response.text.strip() or f"HTTP {response.status_code}"
+                    body = None
                     with suppress(ValueError):
-                        message = _error_message(response.json(), message)
-                    terminal = ErrorEvent(message=message, status_code=response.status_code)
+                        body = response.json()
+                        message = _error_message(body, message)
+                    terminal = ErrorEvent(
+                        message=message,
+                        status_code=response.status_code,
+                        error_code=classify_error_code(message, response.status_code, payload=body),
+                    )
         except (httpx.HTTPError, httpx.InvalidURL) as exc:
             # Protocol errors may include raw request header values.
             terminal = ErrorEvent(message=f"HTTP request failed ({type(exc).__name__}).")
@@ -83,9 +104,41 @@ def _decode_object(data: str) -> dict[str, Any]:
 
 def _error_message(payload: object, fallback: str) -> str:
     if isinstance(payload, dict):
-        error = payload.get("error")
+        error = payload.get("error", payload)
         if isinstance(error, dict):
             message = error.get("message")
             if isinstance(message, str) and message:
                 return message
     return fallback
+
+
+def classify_error_code(
+    message: str, status_code: int | None, *, payload: object = None
+) -> ErrorCode | None:
+    if status_code not in (None, 400, 413):
+        return None
+    if isinstance(payload, dict):
+        error = payload.get("error", payload)
+        if isinstance(error, dict) and any(
+            error.get(key) in ("context_length_exceeded", "prompt_too_long", "request_too_large")
+            for key in ("type", "code")
+        ):
+            return "prompt_too_long"
+    if any(
+        term in message.lower()
+        for term in (
+            "prompt is too long",
+            "context length exceeded",
+            "maximum context length",
+            "too many tokens",
+            "exceeds the context window",
+            "input is too long",
+        )
+    ):
+        return "prompt_too_long"
+    return None
+
+
+def stream_error(chunk: dict[str, Any], fallback: str) -> ErrorEvent:
+    message = _error_message(chunk, fallback)
+    return ErrorEvent(message=message, error_code=classify_error_code(message, None, payload=chunk))

@@ -146,3 +146,37 @@ def test_accumulator_orders_blocks_and_only_explicit_commit_finalizes_turn():
     assert answer.thinking_content() == "Plan first"
     assert answer.text_content() == "Answer"
     assert conversation.total_usage.total_tokens == 12
+
+
+def test_replace_atomic_and_usage():
+    from treejcode.session.manager import ConversationManager
+    from treejcode.session.models import ToolResultBlock, ToolUseBlock
+
+    c = ConversationManager()
+    u = c.begin_user_turn("request")
+    usage = TokenUsage(input_tokens=7, cache_read_input_tokens=4, cache_creation_input_tokens=2)
+    a = c.commit_assistant_turn([ToolUseBlock(name="tool", id="id")], usage)
+    r = c.add_tool_results([ToolResultBlock(tool_use_id="id", content="ok")])
+    c.record_usage(usage)
+    assert c.total_usage.context_tokens == 14 and c.last_usage == usage
+    for invalid in (
+        [],
+        [r],
+        [a],
+        [u, u],
+        [u, a],
+        [u, a, u],
+        [u, Message.assistant_text("x"), r],
+        [u, a, Message.tool_results(r.content * 2)],
+    ):
+        with pytest.raises(ValueError):
+            c.replace_messages(invalid)
+        assert c.messages == (u, a, r)
+    assert c.replace_messages([u, a, r]) == (u, a, r)
+    u.content.clear()
+    assert c.messages[0].text_content() == "request"
+    assert c.last_usage == TokenUsage()
+    assert (
+        c.total_usage.cache_read_input_tokens == 8
+        and c.total_usage.cache_creation_input_tokens == 4
+    )

@@ -51,6 +51,7 @@ def test_main_wires_agent_config_and_default_tools(
     monkeypatch.setenv("TREEJCODE_API_KEY", "synthetic-test-key")
     monkeypatch.setenv("TREEJCODE_SYSTEM_PROMPT", system_prompt)
     monkeypatch.setenv("TREEJCODE_MAX_ITERATIONS", "12")
+    monkeypatch.setenv("TREEJCODE_CONTEXT_WINDOW", "32000")
     (tmp_path / "test.txt").write_text("CLI working directory")
     client = FakeLLMClient(
         [
@@ -72,6 +73,7 @@ def test_main_wires_agent_config_and_default_tools(
         launched.append(app)
         assert app.agent.conversation.messages == ()
         assert app.agent.config.max_iterations == 12
+        assert app.agent.context_window_tokens == 32000
 
         async def complete():
             return [event async for event in app.agent.run("Read the test file")]

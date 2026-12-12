@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
 
-from treejcode.llm._http import HTTPStreamingClient, _decode_object, _error_message
+from treejcode.llm._http import HTTPStreamingClient, _decode_object, stream_error
 from treejcode.llm.base import (
     ErrorEvent,
     MessageDoneEvent,
@@ -34,10 +35,11 @@ class AnthropicClient(HTTPStreamingClient):
         system_prompt: str | None,
         messages: Sequence[Message],
         tools: Sequence[dict[str, Any]] | None = None,
+        max_tokens: int | None = None,
     ) -> AsyncGenerator[StreamEvent, None]:
         payload: dict[str, Any] = {
             "model": self.model_name,
-            "max_tokens": self._config.max_tokens,
+            "max_tokens": self.effective_max_tokens(max_tokens),
             "stream": True,
             "messages": [_serialize_message(message) for message in messages],
         }
@@ -45,6 +47,21 @@ class AnthropicClient(HTTPStreamingClient):
             payload["system"] = system_prompt
         if tools:
             payload["tools"] = list(tools)
+        if self._config.prompt_caching:
+            marker = {"type": "ephemeral"}
+            if tools:
+                payload["tools"][-1] = {**deepcopy(tools[-1]), "cache_control": marker}
+            if system_prompt:
+                payload["system"] = [
+                    {"type": "text", "text": system_prompt, "cache_control": marker}
+                ]
+            if messages:
+                for block in reversed(payload["messages"][-1]["content"]):
+                    if block["type"] in ("tool_use", "tool_result") or (
+                        block["type"] == "text" and block["text"]
+                    ):
+                        block["cache_control"] = marker
+                        break
         if self._config.thinking_enabled:
             payload["thinking"] = {
                 "type": "enabled",
@@ -80,7 +97,7 @@ class _PendingTool:
 async def _stream_events(response: httpx.Response) -> AsyncGenerator[StreamEvent, None]:
     active_blocks: dict[int, str] = {}
     pending_tools: dict[int, _PendingTool] = {}
-    usage = TokenUsage()
+    counters: dict[str, int] = {}
     stop_reason: str | None = None
 
     async for frame in iter_sse_events(response):
@@ -89,11 +106,8 @@ async def _stream_events(response: httpx.Response) -> AsyncGenerator[StreamEvent
         chunk = _decode_object(frame.data)
         match chunk.get("type", frame.event):
             case "message_start":
-                counts = chunk["message"].get("usage") or {}
-                usage = TokenUsage(
-                    input_tokens=counts.get("input_tokens", 0),
-                    output_tokens=counts.get("output_tokens", 0),
-                )
+                counters.update(chunk["message"].get("usage") or {})
+                usage = _usage(counters)
                 yield UsageEvent(usage=usage)
             case "content_block_start":
                 index = chunk["index"]
@@ -138,11 +152,9 @@ async def _stream_events(response: httpx.Response) -> AsyncGenerator[StreamEvent
             case "message_delta":
                 stop_reason = chunk["delta"].get("stop_reason") or stop_reason
                 counts = chunk.get("usage") or {}
-                if "output_tokens" in counts:
-                    usage = TokenUsage(
-                        input_tokens=usage.input_tokens,
-                        output_tokens=counts["output_tokens"],
-                    )
+                if counts:
+                    counters.update(counts)
+                    usage = _usage(counters)
                     yield UsageEvent(usage=usage)
             case "message_stop":
                 if pending_tools:
@@ -153,5 +165,16 @@ async def _stream_events(response: httpx.Response) -> AsyncGenerator[StreamEvent
                     yield MessageDoneEvent(stop_reason=stop_reason)
                 return
             case "error":
-                yield ErrorEvent(message=_error_message(chunk, "Anthropic stream error."))
+                yield stream_error(chunk, "Anthropic stream error.")
                 return
+
+
+def _usage(counts: dict[str, int]) -> TokenUsage:
+    read = counts.get("cache_read_input_tokens", 0)
+    created = counts.get("cache_creation_input_tokens", 0)
+    return TokenUsage(
+        input_tokens=counts.get("input_tokens", 0) + read + created,
+        output_tokens=counts.get("output_tokens", 0),
+        cache_read_input_tokens=read,
+        cache_creation_input_tokens=created,
+    )

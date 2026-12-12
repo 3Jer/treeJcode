@@ -48,10 +48,14 @@ class MessageDoneEvent(BaseModel):
     stop_reason: str | None = None
 
 
+type ErrorCode = Literal["prompt_too_long"]
+
+
 class ErrorEvent(BaseModel):
     type: Literal["error"] = "error"
     message: str
     status_code: int | None = None
+    error_code: ErrorCode | None = None
 
 
 type StreamEvent = (
@@ -76,12 +80,16 @@ class LLMClient(Protocol):
     @property
     def model_name(self) -> str: ...
 
+    @property
+    def thinking_enabled(self) -> bool: ...
+
     def stream_chat(
         self,
         *,
         system_prompt: str | None,
         messages: Sequence[Message],
         tools: Sequence[dict[str, Any]] | None = None,
+        max_tokens: int | None = None,
     ) -> AsyncIterator[StreamEvent]: ...
 
     async def aclose(self) -> None: ...

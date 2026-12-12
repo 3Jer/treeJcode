@@ -14,7 +14,7 @@ def _frame(chunk: dict, event: str | None = None) -> str:
     return f"{event_header}data: {json.dumps(chunk)}\n\n"
 
 
-async def _chat(config, handler, *, system_prompt=None, messages=()):
+async def _chat(config, handler, *, system_prompt=None, messages=(), **kwargs):
     from treejcode.llm.base import create_llm_client
 
     http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
@@ -22,7 +22,9 @@ async def _chat(config, handler, *, system_prompt=None, messages=()):
     try:
         return [
             event
-            async for event in client.stream_chat(system_prompt=system_prompt, messages=messages)
+            async for event in client.stream_chat(
+                system_prompt=system_prompt, messages=messages, **kwargs
+            )
         ]
     finally:
         await client.aclose()
@@ -75,7 +77,13 @@ async def test_anthropic_stream_and_signed_history_round_trip(base_url):
             "model": "claude-sonnet-4-6",
             "max_tokens": 4096,
             "stream": True,
-            "system": "System instructions",
+            "system": [
+                {
+                    "type": "text",
+                    "text": "System instructions",
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ],
             "thinking": {"type": "enabled", "budget_tokens": 2048},
             "messages": [
                 {"role": "user", "content": [{"type": "text", "text": "First question"}]},
@@ -87,7 +95,16 @@ async def test_anthropic_stream_and_signed_history_round_trip(base_url):
                         {"type": "text", "text": "Previous answer"},
                     ],
                 },
-                {"role": "user", "content": [{"type": "text", "text": "Next question"}]},
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "Next question",
+                            "cache_control": {"type": "ephemeral"},
+                        }
+                    ],
+                },
             ],
         }
         return httpx.Response(
@@ -335,3 +352,102 @@ async def test_openai_eof_without_a_valid_chunk_is_an_error(invalid_choices):
 
     assert len(events) == 1
     assert isinstance(events[0], ErrorEvent)
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "openai"])
+@pytest.mark.parametrize("status", [200, 400, 413])
+async def test_context_error(provider, status):
+    payload = {"type": "error", "error": {"code": "context_length_exceeded", "message": "limit"}}
+
+    def handler(request):
+        return httpx.Response(
+            status, text=_frame(payload) if status == 200 else json.dumps(payload)
+        )
+
+    events = await _chat(LLMConfig(provider=provider), handler)
+    assert events[-1].error_code == "prompt_too_long"
+
+
+@pytest.mark.parametrize("caching", [True, False])
+async def test_cache_and_thinking(caching):
+    tool = {"name": "test"}
+
+    def handler(request):
+        data = json.loads(request.content)
+        assert data["max_tokens"] == 3072 and data["thinking"]["budget_tokens"] == 2048
+        assert ("cache_control" in data["tools"][0]) == caching
+        assert isinstance(data["system"], list) == caching
+        assert ["cache_control" in b for b in data["messages"][0]["content"]] == [
+            caching,
+            False,
+            False,
+        ]
+        return httpx.Response(
+            200,
+            text=_frame(
+                {
+                    "type": "message_start",
+                    "message": {
+                        "usage": {
+                            "input_tokens": 3,
+                            "cache_read_input_tokens": 5,
+                            "cache_creation_input_tokens": 7,
+                        }
+                    },
+                }
+            )
+            + _frame(
+                {
+                    "type": "message_delta",
+                    "delta": {},
+                    "usage": {"output_tokens": 4, "cache_read_input_tokens": 6},
+                }
+            )
+            + _frame({"type": "message_stop"}),
+        )
+
+    events = await _chat(
+        LLMConfig(prompt_caching=caching, thinking_enabled=True),
+        handler,
+        system_prompt="s",
+        tools=[tool],
+        max_tokens=500,
+        messages=[
+            Message(
+                role="assistant",
+                content=[TextBlock(text="x"), TextBlock(text=""), ThinkingBlock(thinking="y")],
+            )
+        ],
+    )
+    assert tool == {"name": "test"}
+    assert events[0].usage.input_tokens == 15
+    assert events[1].usage == TokenUsage(
+        input_tokens=16, output_tokens=4, cache_read_input_tokens=6, cache_creation_input_tokens=7
+    )
+
+
+async def test_openai_cache_breakdown():
+    def handler(request):
+        assert json.loads(request.content)["max_tokens"] == 8000
+        return httpx.Response(
+            200,
+            text=_frame(
+                {"usage": {"prompt_tokens": 10, "prompt_tokens_details": {"cached_tokens": 8}}}
+            )
+            + "data: [DONE]\n\n",
+        )
+
+    events = await _chat(LLMConfig(provider="openai"), handler, max_tokens=8000)
+    assert events[0].usage == TokenUsage(input_tokens=10, cache_read_input_tokens=8)
+
+
+async def test_fake_override():
+    from treejcode.llm.fake import FakeLLMClient
+
+    fake = FakeLLMClient(thinking_enabled=True, thinking_budget=900)
+    await anext(fake.stream_chat(system_prompt=None, messages=[], max_tokens=8000))
+    assert (
+        fake.requests[0].max_tokens == 8000
+        and fake.thinking_enabled
+        and fake.thinking_budget == 900
+    )
