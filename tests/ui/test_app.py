@@ -716,3 +716,281 @@ async def test_session_ui(tmp_path):
         assert app.focused is app.query_one(ChatInput)
         assert len(app.agent.conversation.messages) == 4
         assert "Memory saved" not in active.path.read_text()
+
+
+async def test_slash_local_notices_and_runtime_transcript_sync(tmp_path):
+    from treejcode.config import SessionConfig
+    from treejcode.session import SessionManager
+    from treejcode.ui.app import TreeJCodeApp
+
+    manager = SessionManager(tmp_path, SecurityConfig(), SessionConfig())
+    active = await manager.create_session()
+    await active.append_message(Message.user_text("old question"))
+    await active.append_message(Message.assistant_text("old answer"), TokenUsage(input_tokens=42))
+    with active.path.open("a") as stream:
+        stream.write("broken\n")
+    before = active.path.read_bytes()
+    client = FakeLLMClient()
+    agent = _agent(client, tmp_path, session_manager=manager, active_session=active)
+    async with TreeJCodeApp(agent).run_test() as pilot:
+        for command in ("/", "/status", "/do", "/resume"):
+            await _send(pilot, command)
+        assert not client.requests and not agent.conversation.messages
+        assert "可用命令" in _transcript(pilot) and "未知命令: /do" in _transcript(pilot)
+        assert "用法：/resume" in _transcript(pilot)
+        await _send(pilot, "/clear")
+        assert "可用命令" not in _transcript(pilot) and "已清空" in _transcript(pilot)
+        await _send(pilot, f"/session resume {active.session_id}")
+        text = _transcript(pilot)
+        assert "已清空" not in text and "old question" in text and "old answer" in text
+        assert "corrupted" in text and "已恢复会话" in text and "42 in" in _status(pilot)
+        await _send(pilot, "/resume invalid")
+        assert "old answer" in _transcript(pilot)
+        await _send(pilot, "/session new")
+        assert "old answer" not in _transcript(pilot) and "0 in" in _status(pilot)
+        assert not client.requests and active.path.read_bytes() == before
+
+
+async def test_slash_prompt_handoff_and_path_passthrough(tmp_path):
+    from treejcode.ui.app import TreeJCodeApp
+
+    client = FakeLLMClient([[TextDeltaEvent(delta="review answer"), MessageDoneEvent()]] * 4)
+    async with TreeJCodeApp(_agent(client, tmp_path)).run_test() as pilot:
+        await _send(pilot, "/review 重点看并发")
+        await pilot.pause()
+        assert "review answer" in _transcript(pilot)
+        prompt = client.requests[0].messages[-1].text_content()
+        assert "git diff" in prompt and "补充关注点：重点看并发" in prompt
+        await _send(pilot, "/plan 设计缓存方案")
+        await pilot.pause()
+        assert pilot.app.agent.mode == "plan" and "/plan 退出" in _status(pilot)
+        assert pilot.app.agent.conversation.messages[-2] == Message.user_text("设计缓存方案")
+        await _send(pilot, "/plan")
+        for raw in ("/etc/hosts", "// comment"):
+            await _send(pilot, raw)
+            await pilot.pause()
+            assert client.requests[-1].messages[-1].text_content() == raw
+        assert len(client.requests) == 4
+
+
+@pytest.mark.parametrize("action", ["escape", "close"])
+async def test_slash_compact_cancellation_and_shutdown(tmp_path, action):
+    from treejcode.config import CompactionConfig
+    from treejcode.ui.app import TreeJCodeApp
+    from treejcode.ui.widgets import ChatInput
+
+    started = asyncio.Event()
+    closed = []
+
+    async def pending():
+        try:
+            started.set()
+            await asyncio.Future()
+            yield MessageDoneEvent()
+        finally:
+            closed.append(not client.closed)
+
+    client = FakeLLMClient([pending()])
+    agent = _agent(client, tmp_path, compaction_config=CompactionConfig(keep_recent_tokens=512))
+    before = agent.conversation.restore_messages(
+        [Message.user_text("x" * 4000), Message.assistant_text("ok")]
+    )
+    async with TreeJCodeApp(agent).run_test() as pilot:
+        area = pilot.app.query_one(ChatInput)
+        await _send(pilot, "/c")
+        await asyncio.wait_for(started.wait(), timeout=2)
+        assert "Compacting..." in _status(pilot) and area.read_only
+        await pilot.press("shift+tab", "tab", "a", "enter")
+        assert agent.mode == "default" and not area.text
+        if action == "escape":
+            await pilot.press("escape")
+            await pilot.pause()
+            assert "[Compaction cancelled]" in _transcript(pilot)
+            assert "State: Idle" in _status(pilot) and not area.read_only
+            await _send(pilot, "/help")
+            assert "可用命令" in _transcript(pilot)
+    assert closed == [True] and client.closed and len(client.requests) == 1
+    assert agent.conversation.messages == before and not agent.is_running
+
+
+async def test_slash_completion_popup_and_normal_tabs(tmp_path):
+    from treejcode.ui.app import TreeJCodeApp
+    from treejcode.ui.widgets import ChatInput, CommandSuggestions, StatusBar
+
+    client = FakeLLMClient()
+    async with TreeJCodeApp(_agent(client, tmp_path)).run_test(size=(60, 24)) as pilot:
+        area = pilot.app.query_one(ChatInput)
+        popup = pilot.app.query_one(CommandSuggestions)
+        status = pilot.app.query_one(StatusBar)
+        assert "/help" in status._status_text(58).plain and not popup.display
+        area.load_text("/he")
+        await pilot.press("tab")
+        assert area.text == "/help " and area.cursor_location == (0, 6) and not popup.display
+        area.load_text("/s")
+        await pilot.press("tab")
+        assert area.text == "/s" and popup.display
+        assert all(s in str(popup.content) for s in ("/sandbox", "/session", "/status"))
+        await pilot.press("escape")
+        assert not popup.display and area.text == "/s"
+        area.set_input_text("/s")
+        await pilot.press("tab", "space")
+        assert not popup.display
+        for raw in ("plain", "/etc/hosts", "/h arg", "/x\ny", "//"):
+            area.load_text(raw)
+            area.move_cursor(area.document.end)
+            await pilot.press("tab")
+            assert area.text == raw + "\t" and not popup.display
+        area.set_input_text("/")
+        await pilot.press("tab")
+        assert popup.display and "/compact (/c)" in str(popup.content)
+        await pilot.press("enter")
+        assert not popup.display and "可用命令" in _transcript(pilot)
+        await pilot.press("shift+tab")
+        assert pilot.app.agent.mode == "acceptEdits" and not client.requests
+
+
+async def test_slash_custom_registry_lcp_and_deferred_work(tmp_path):
+    from treejcode.commands import Command, CommandRegistry
+    from treejcode.ui.app import TreeJCodeApp
+    from treejcode.ui.widgets import ChatInput, CommandSuggestions
+
+    client = FakeLLMClient([[TextDeltaEvent(delta="custom answer"), MessageDoneEvent()]])
+    registry = CommandRegistry()
+
+    async def handle(ctx):
+        ctx.ui.send_user_message("custom prompt")
+        await asyncio.sleep(0)
+        assert not client.requests
+        ctx.ui.add_system_message("handler finished")
+
+    for name in ("testing", "tester"):
+        registry.register(Command(name, "custom", "prompt", handle, cancellable=True))
+    app = TreeJCodeApp(_agent(client, tmp_path), command_registry=registry)
+    async with app.run_test() as pilot:
+        area = app.query_one(ChatInput)
+        area.load_text("/t")
+        await pilot.press("tab")
+        assert area.text == "/test" and app.query_one(CommandSuggestions).display
+        await _send(pilot, "/tester")
+        await pilot.pause()
+        text = _transcript(pilot)
+        assert text.index("handler finished") < text.index("custom answer")
+        assert client.requests[0].messages[-1].text_content() == "custom prompt"
+
+
+@pytest.mark.parametrize("outcome", ["failed", "background_failed", "cancelled"])
+async def test_unsuccessful_command_does_not_handoff_a_queued_prompt(tmp_path, outcome):
+    from treejcode.commands import Command, CommandRegistry
+    from treejcode.ui.app import TreeJCodeApp
+
+    client = FakeLLMClient()
+    registry = CommandRegistry()
+
+    async def handle(ctx):
+        ctx.ui.send_user_message("should not be sent")
+        if outcome != "cancelled":
+            raise RuntimeError("command failed")
+        await ctx.cancel_event.wait()
+
+    registry.register(
+        Command("sample", "sample", "prompt", handle, cancellable=outcome != "failed")
+    )
+    agent = _agent(client, tmp_path)
+    async with TreeJCodeApp(agent, command_registry=registry).run_test() as pilot:
+        await _send(pilot, "/sample")
+        if outcome == "cancelled":
+            await pilot.press("escape")
+        else:
+            assert "command failed" in _transcript(pilot)
+        await pilot.pause()
+        assert not client.requests and not agent.conversation.messages
+        assert "State: Idle" in _status(pilot)
+
+
+async def test_narrow_status_preserves_plan_hint_and_compaction_state(tmp_path):
+    from rich.cells import cell_len
+
+    from treejcode.ui.app import TreeJCodeApp
+    from treejcode.ui.widgets import StatusBar
+
+    async with TreeJCodeApp(_agent(FakeLLMClient(), tmp_path)).run_test(size=(44, 24)) as pilot:
+        bar = pilot.app.query_one(StatusBar)
+        bar.set_status(
+            TokenUsage(),
+            "Compacting...",
+            mode="plan",
+            context_tokens=900,
+            context_window=1000,
+            compaction_circuit_open=True,
+        )
+        text = bar._status_text(42).plain
+        assert all(cell_len(line) <= 42 for line in text.splitlines())
+        for label in (
+            "Mode: Plan",
+            "Sandbox: Off",
+            "Ctx: 90%",
+            "[Compact paused]",
+            "/plan 退出",
+            "State: Compacting...",
+        ):
+            assert label in text
+
+
+async def test_resume_prompt_failure_keeps_transcript_in_sync(tmp_path):
+    from treejcode.config import SessionConfig
+    from treejcode.session import SessionManager
+    from treejcode.ui.app import TreeJCodeApp
+
+    class BrokenReminder:
+        def get_reminders(self, context):
+            raise RuntimeError("reminder unavailable")
+
+    manager = SessionManager(tmp_path, SecurityConfig(), SessionConfig())
+    saved = await manager.create_session()
+    await saved.append_message(Message.user_text("saved question"))
+    await saved.append_message(Message.assistant_text("saved answer"))
+    agent = _agent(
+        FakeLLMClient(), tmp_path, session_manager=manager, reminder_providers=[BrokenReminder()]
+    )
+    await agent.new_session()
+    agent.conversation.restore_messages(
+        [Message.user_text("other question"), Message.assistant_text("ok")]
+    )
+    async with TreeJCodeApp(agent).run_test() as pilot:
+        await _send(pilot, f"/resume {saved.session_id}")
+        text = _transcript(pilot)
+        assert "reminder unavailable" in text
+        assert agent.session_id == saved.session_id
+        assert "saved question" in text and "other question" not in text
+        assert "已恢复会话" in text and "State: Idle" in _status(pilot)
+
+
+async def test_resume_locks_input_during_recovery_compaction(tmp_path):
+    from treejcode.config import SessionConfig
+    from treejcode.session import SessionManager
+    from treejcode.ui.app import TreeJCodeApp
+    from treejcode.ui.widgets import ChatInput
+
+    manager = SessionManager(tmp_path, SecurityConfig(), SessionConfig())
+    saved = await manager.create_session()
+    for _ in range(12):
+        await saved.append_message(Message.user_text("x" * 1400))
+        await saved.append_message(Message.assistant_text("answer"))
+    observed = []
+
+    async def summary():
+        observed.append(app.query_one(ChatInput).read_only)
+        yield TextDeltaEvent(delta="<summary>restored</summary>")
+        yield MessageDoneEvent()
+
+    agent = _agent(
+        FakeLLMClient([summary()]), tmp_path, session_manager=manager, context_window_tokens=6000
+    )
+    await agent.new_session()
+    app = TreeJCodeApp(agent)
+    async with app.run_test() as pilot:
+        await _send(pilot, f"/resume {saved.session_id}")
+        await pilot.pause()
+        assert observed == [True]
+        assert not app.query_one(ChatInput).read_only
+        assert "restored" in _transcript(pilot) and "State: Idle" in _status(pilot)

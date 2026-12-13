@@ -70,6 +70,9 @@ def estimate_prompt_tokens(
 
 class ContextTokenTracker:
     def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
         self._baseline_tokens: int | None = None
         self._baseline_message_count = 0
 
@@ -81,8 +84,7 @@ class ContextTokenTracker:
     def reset_after_compaction(
         self, messages: Sequence[Message], *, system_prompt: str = "", tools: Tools = None
     ) -> None:
-        self._baseline_tokens = None
-        self._baseline_message_count = 0
+        self.reset()
 
     def estimate_current_tokens(
         self, messages: Sequence[Message], *, system_prompt: str = "", tools: Tools = None

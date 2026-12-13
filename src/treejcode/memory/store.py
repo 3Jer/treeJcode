@@ -25,7 +25,7 @@ def validate_filename(filename: str) -> str:
     return filename
 
 
-def atomic_write(path: Path, text: str) -> None:
+def atomic_write(path: Path, text: str, *, create_only: bool = False) -> None:
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".mem-", delete=False) as f:
         temp = Path(f.name)
         try:
@@ -36,7 +36,11 @@ def atomic_write(path: Path, text: str) -> None:
             temp.unlink(missing_ok=True)
             raise
     try:
-        os.replace(temp, path)
+        if create_only:
+            # Publish a complete file only if the generated name is still free.
+            os.link(temp, path)
+        else:
+            os.replace(temp, path)
     finally:
         temp.unlink(missing_ok=True)
 
@@ -205,8 +209,23 @@ class MemoryStore:
         async with self.lock:
             return await finish_io(lambda: self._apply(actions))
 
-    async def upsert(self, entry: MemoryEntry) -> ExtractionResult:
-        return await self.apply([entry])
+    async def upsert(self, entry: MemoryEntry, *, create_only: bool = False) -> ExtractionResult:
+        if not create_only:
+            return await self.apply([entry])
+
+        def create() -> ExtractionResult:
+            check_directory(self.cwd, self.memory_dir)
+            self.memory_dir.mkdir(parents=True, exist_ok=True)
+            atomic_write(
+                self.memory_dir / validate_filename(entry.filename),
+                entry.markdown(),
+                create_only=True,
+            )
+            self.rebuild_index()
+            return ExtractionResult(added=(entry.filename,))
+
+        async with self.lock:
+            return await finish_io(create)
 
     async def delete(self, filename: str) -> bool:
         return bool((await self.apply([validate_filename(filename)])).deleted)

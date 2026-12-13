@@ -13,6 +13,7 @@ from textual.geometry import Size
 from textual.message import Message as TextualMessage
 from textual.widgets import Static, TextArea
 
+from treejcode.commands import CompletionCandidate
 from treejcode.config import AgentMode
 from treejcode.core.events import PermissionRequestEvent
 from treejcode.security.models import ApprovalChoice, SandboxMode
@@ -51,9 +52,34 @@ def _tool_label(name: str, params: dict[str, Any]) -> str:
 
 class ChatInput(TextArea):
     BINDINGS = [
+        Binding("tab", "complete_command", show=False, priority=True),
         Binding("enter", "submit", show=False, priority=True),
         Binding("shift+enter,ctrl+j", "chat_newline", show=False, priority=True),
     ]
+
+    class CompleteRequested(TextualMessage):
+        def __init__(self, prefix: str) -> None:
+            super().__init__()
+            self.prefix = prefix
+
+    def slash_prefix(self) -> str | None:
+        text = self.text
+        if self.read_only or not text.startswith("/") or "/" in text[1:]:
+            return None
+        if any(char.isspace() for char in text):
+            return None
+        return text[1:]
+
+    def action_complete_command(self) -> None:
+        prefix = self.slash_prefix()
+        if prefix is not None:
+            self.post_message(self.CompleteRequested(prefix))
+        elif not self.read_only:
+            self.replace("\t", *self.selection, maintain_selection_offset=False)
+
+    def set_input_text(self, text: str) -> None:
+        self.text = text
+        self.move_cursor((0, len(text)))
 
     class Submitted(TextualMessage):
         def __init__(self, text: str) -> None:
@@ -69,6 +95,30 @@ class ChatInput(TextArea):
     def action_chat_newline(self) -> None:
         if not self.read_only:
             self.replace("\n", *self.selection, maintain_selection_offset=False)
+
+
+class CommandSuggestions(Static):
+    DEFAULT_CSS = "CommandSuggestions { height: auto; padding: 0 1; background: $panel; }"
+
+    def __init__(self) -> None:
+        super().__init__(markup=False)
+        self.display = False
+
+    def show_candidates(self, candidates: Sequence[CompletionCandidate]) -> None:
+        rows = []
+        for item in candidates[:10]:
+            alternatives = (item.command_name,) if item.is_alias else item.aliases
+            aliases = ", ".join(f"/{name}" for name in alternatives)
+            hint = f" ({aliases})" if aliases else ""
+            rows.append(f"{item.insert_text}{hint} — {item.description}")
+        if len(candidates) > 10:
+            rows.append(f"… 另有 {len(candidates) - 10} 项")
+        self.update("\n".join(rows))
+        self.display = bool(rows)
+
+    def clear_candidates(self) -> None:
+        self.update("")
+        self.display = False
 
 
 class ConversationView(VerticalScroll):
@@ -205,6 +255,7 @@ class StatusBar(Static):
             self._mode_label += f" | Ctx: {context_tokens / context_window:.0%}"
             if compaction_circuit_open:
                 self._mode_label += " [Compact paused]"
+        self._mode_label += " | /plan 退出" if mode == "plan" else " | /help"
         self._state = f"State: {state}"
         self.update(self._status_text(0))
 
@@ -212,12 +263,19 @@ class StatusBar(Static):
         details = f" | {self._tokens} | {self._state}"
         mode = f" | {self._mode_label}"
         if width and width < cell_len(self._provider + mode + details):
+            mode_lines = []
+            for segment in self._mode_label.split(" | "):
+                if mode_lines and cell_len(mode_lines[-1] + " | " + segment) <= width:
+                    mode_lines[-1] += " | " + segment
+                else:
+                    mode_lines.append(segment)
+            label = "\n".join(mode_lines)
             identity_width = width - cell_len(details)
-            if identity_width <= 0:
-                return Text(f"{self._identity}\n{self._mode_label}\n{self._tokens}\n{self._state}")
+            if identity_width < cell_len(self._provider):
+                return Text(f"{self._identity}\n{label}\n{self._tokens}\n{self._state}")
             identity = Text(self._identity)
             identity.truncate(identity_width, overflow="ellipsis")
-            return identity.append(details + "\n" + self._mode_label)
+            return identity.append(details + "\n" + label)
         identity = Text(self._identity)
         if width:
             identity.truncate(width - cell_len(mode + details), overflow="ellipsis")

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
-from contextlib import aclosing
-from dataclasses import asdict, replace
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Sequence
+from contextlib import aclosing, contextmanager, suppress
+from dataclasses import asdict, dataclass, replace
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -72,13 +73,14 @@ from treejcode.security.models import (
     ApprovalChoice,
     ApprovalHandler,
     PermissionRequest,
+    PermissionRule,
     SandboxMode,
     SandboxStatus,
     SecurityConfig,
 )
 from treejcode.security.os_sandbox import OsSandbox
-from treejcode.security.rules import PermissionConfigError, RuleStore
-from treejcode.session import ActiveSession, RecoveredSession, SessionManager
+from treejcode.security.rules import PermissionConfigError, RuleStore, parse_rule
+from treejcode.session import ActiveSession, RecoveredSession, SessionManager, SessionSummary
 from treejcode.session.manager import ConversationManager, StreamTurnAccumulator
 from treejcode.session.models import (
     ContentBlock,
@@ -96,8 +98,30 @@ if TYPE_CHECKING:
     from treejcode.mcp.manager import MCPManager
     from treejcode.mcp.models import MCPServerStatus
     from treejcode.memory.coordinator import MemoryCoordinator
+    from treejcode.memory.store import ExtractionResult, MemoryEntry
 
 type _StreamItem = StreamEvent | Exception | asyncio.CancelledError | None
+
+
+@dataclass(frozen=True, slots=True)
+class AgentStatusSnapshot:
+    mode: AgentMode
+    sandbox_status: SandboxStatus
+    provider: str
+    model: str
+    total_usage: TokenUsage
+    estimated_context_tokens: int
+    context_window_tokens: int
+    compaction_circuit_open: bool
+    registered_tools_count: int
+    enabled_tools_count: int
+    mcp_servers: tuple[MCPServerStatus, ...]
+    message_count: int
+    memory_count: int | None  # None if memory coordinator disabled
+    cwd: Path
+    session_id: str
+    session_persisted: bool
+    session_path: Path | None
 
 
 class _ResponseError(RuntimeError):
@@ -199,6 +223,7 @@ class AgentLoop:
         self._registry = registry
         self._tool_context = tool_context
         self._config = config.model_copy() if config is not None else AgentConfig()
+        self._pre_plan_mode: AgentMode = self.mode if self.mode != "plan" else "default"
         self._os_name = os_name
         self._environment = environment
         self._mcp_manager = mcp_manager
@@ -268,6 +293,84 @@ class AgentLoop:
     def compaction_circuit_open(self) -> bool:
         return self._compactor.circuit_open
 
+    @property
+    def cwd(self) -> Path:
+        return self._tool_context.cwd
+
+    @property
+    def session_id(self) -> str:
+        return self._session_id
+
+    @property
+    def session_persistence_enabled(self) -> bool:
+        return self._session_manager is not None
+
+    @property
+    def memory_enabled(self) -> bool:
+        return self._memory is not None
+
+    @property
+    def auto_memory_enabled(self) -> bool:
+        return (
+            self._memory is not None
+            and self._memory.prompt_provider.store.config.auto_memory_enabled
+        )
+
+    @property
+    def plan_file(self) -> str:
+        return self._config.plan_file
+
+    async def get_status_snapshot(self) -> AgentStatusSnapshot:
+        memory_count = None
+        if self.memory_enabled:
+            with suppress(OSError):
+                memory_count = len(await self.list_memories())
+        return AgentStatusSnapshot(
+            mode=self.mode,
+            sandbox_status=self.sandbox_status,
+            provider=self.provider_name,
+            model=self.model_name,
+            total_usage=self.conversation.total_usage,
+            estimated_context_tokens=self.estimated_context_tokens,
+            context_window_tokens=self.context_window_tokens,
+            compaction_circuit_open=self.compaction_circuit_open,
+            registered_tools_count=len(self._registry.list_tools(enabled_only=False)),
+            enabled_tools_count=len(self._registry.list_tools()),
+            mcp_servers=self._mcp_manager.statuses if self._mcp_manager else (),
+            message_count=len(self.conversation.messages),
+            memory_count=memory_count,
+            cwd=self.cwd,
+            session_id=self.session_id,
+            session_persisted=self._active_session is not None,
+            session_path=self._active_session.path if self._active_session else None,
+        )
+
+    def _require_memory(self) -> MemoryCoordinator:
+        if self._memory is None:
+            raise RuntimeError("Memory system is disabled.")
+        return self._memory
+
+    async def list_memories(self) -> list[MemoryEntry]:
+        return await asyncio.to_thread(self._require_memory().prompt_provider.store.entries)
+
+    async def read_memory(self, filename: str) -> MemoryEntry | None:
+        return await self._require_memory().prompt_provider.store.read(filename)
+
+    async def upsert_memory(
+        self, entry: MemoryEntry, *, create_only: bool = False
+    ) -> ExtractionResult:
+        memory = self._require_memory()
+        result = await memory.prompt_provider.store.upsert(entry, create_only=create_only)
+        await memory.refresh_prompt_snapshot()
+        return result
+
+    async def delete_memory(self, filename: str) -> bool:
+        memory = self._require_memory()
+        deleted = await memory.prompt_provider.store.delete(filename)
+        if deleted:
+            await memory.refresh_prompt_snapshot()
+        return deleted
+
     def set_background_event_listener(self, listener: Callable[[AgentEvent], None] | None) -> None:
         self._listener = listener
         if self._memory:
@@ -277,47 +380,127 @@ class AgentLoop:
         async with self._initializing:
             if self._initialized:
                 return ()
-            events: list[AgentEvent] = []
             if self._session_manager:
                 await self._guard_io(
                     self._session_manager.cleanup_expired(keep_session_id=self._session_id)
                 )
-            recovered = self._recovered_session
-            if self._memory:
-                await self._guard_io(self._memory.initialize(recovered_session=recovered))
-            if recovered:
-                self._conversation.restore_messages(
-                    recovered.messages, total_usage=recovered.total_usage
+            return await self._initialize_history(self._recovered_session)
+
+    async def _initialize_history(
+        self, recovered: RecoveredSession | None
+    ) -> tuple[AgentEvent, ...]:
+        events: list[AgentEvent] = []
+        if recovered:
+            self._conversation.restore_messages(
+                recovered.messages, total_usage=recovered.total_usage
+            )
+            self._estimated_tokens = self._compactor.token_tracker.estimate_current_tokens(
+                recovered.messages
+            )
+        if self._memory:
+            self._memory.prompt_provider.clear_stale_session_notice()
+            await self._guard_io(self._memory.initialize(recovered_session=recovered))
+        if recovered:
+            if recovered.corrupted_lines:
+                events.append(
+                    SessionNoticeEvent(
+                        level="warning",
+                        message=f"Skipped {recovered.corrupted_lines} corrupted session lines.",
+                    )
                 )
-                if recovered.corrupted_lines:
-                    events.append(
-                        SessionNoticeEvent(
-                            level="warning",
-                            message=f"Skipped {recovered.corrupted_lines} corrupted session lines.",
-                        )
+            if recovered.repaired_tool_calls:
+                events.append(
+                    SessionNoticeEvent(
+                        level="warning",
+                        message=f"Repaired {recovered.repaired_tool_calls} tool calls.",
                     )
-                if recovered.repaired_tool_calls:
-                    events.append(
-                        SessionNoticeEvent(
-                            level="warning",
-                            message=f"Repaired {recovered.repaired_tool_calls} tool calls.",
-                        )
+                )
+            if recovered.is_stale:
+                events.append(
+                    SessionNoticeEvent(
+                        message=f"Session last active {recovered.elapsed_hours:.1f} hours ago."
                     )
-                if recovered.is_stale:
-                    events.append(
-                        SessionNoticeEvent(
-                            message=f"Session last active {recovered.elapsed_hours:.1f} hours ago."
-                        )
-                    )
-                if recovered.messages:
+                )
+            if recovered.messages:
+                # History has been restored. A failed context check must not strand
+                # the UI on the previous session while the engine writes to this one.
+                try:
                     async with Cancellation(None) as cancellation:
                         prompt = await self._assemble_prompt(0, cancellation)
                         if trigger := self._compactor.trigger_for(prompt):
                             result = await self._compact(prompt, trigger, cancellation)
                             events.append(self._compaction_event(result, 0))
-            self._initialized = True
-            events.extend(self._take_notices())
-            return tuple(events)
+                except Exception as exc:
+                    events.append(
+                        SessionNoticeEvent(
+                            level="warning", message=f"Recovery context check failed: {exc}"
+                        )
+                    )
+        self._initialized = True
+        events.extend(self._take_notices())
+        return tuple(events)
+
+    def _require_idle(self) -> None:
+        if self._running:
+            raise RuntimeError("AgentLoop is already running.")
+
+    @contextmanager
+    def _exclusive_operation(self) -> Iterator[None]:
+        self._require_idle()
+        self._running = True
+        try:
+            yield
+        finally:
+            self._running = False
+
+    def _require_sessions(self) -> SessionManager:
+        if self._session_manager is None:
+            raise RuntimeError("Session persistence is disabled (--no-session).")
+        return self._session_manager
+
+    async def new_session(self) -> str:
+        with self._exclusive_operation():
+            async with self._initializing:
+                active = None
+                if self._session_manager:
+                    active = await self._session_manager.create_session(
+                        provider=self.provider_name, model=self.model_name
+                    )
+                self._active_session = active
+                self._session_id = active.session_id if active else uuid4().hex[:12]
+                self._recovered_session = None
+                self._conversation.clear()
+                self._compactor.reset()
+                self._estimated_tokens = 0
+                if self._memory:
+                    self._memory.prompt_provider.clear_stale_session_notice()
+                    await self._guard_io(self._memory.refresh_prompt_snapshot())
+                self._initialized = True
+                return self.session_id
+
+    async def resume_session(self, session_id: str) -> tuple[AgentEvent, ...]:
+        with self._exclusive_operation():
+            async with self._initializing:
+                active, recovered = await self._require_sessions().resume_session(session_id)
+                self._active_session = active
+                self._session_id = active.session_id
+                self._recovered_session = recovered
+                self._compactor.reset()
+                return await self._initialize_history(recovered)
+
+    async def list_sessions(self) -> list[SessionSummary]:
+        self._require_idle()
+        return await self._require_sessions().list_sessions()
+
+    async def delete_session(self, session_id: str) -> bool:
+        with self._exclusive_operation():
+            manager = self._require_sessions()
+            if session_id == self.session_id:
+                raise ValueError(
+                    "Cannot delete the currently active session. "
+                    "Switch sessions with /clear or /session new first."
+                )
+            return await manager.delete_session(session_id)
 
     async def _guard_io(self, operation: Awaitable[object]) -> None:
         try:
@@ -379,26 +562,41 @@ class AgentLoop:
     async def compact(
         self, *, instructions: str | None = None, cancel_event: asyncio.Event | None = None
     ) -> CompactionResult:
-        if self._running:
-            raise RuntimeError("AgentLoop is already running.")
-        self._running = True
         try:
-            async with Cancellation(cancel_event) as cancellation:
-                cancellation.check()
-                prompt = await self._assemble_prompt(0, cancellation)
-                result = await self._compact(
-                    prompt, "manual", cancellation, instructions=instructions
-                )
-                if self._listener:
-                    for notice in self._take_notices():
-                        self._listener(notice)
-                return result
-        finally:
-            self._running = False
+            with self._exclusive_operation():
+                return await self._manual_compact(instructions, cancel_event)
+        except RunCancelled:
+            raise asyncio.CancelledError from None
+
+    async def _manual_compact(
+        self, instructions: str | None, cancel_event: asyncio.Event | None
+    ) -> CompactionResult:
+        async with Cancellation(cancel_event) as cancellation:
+            cancellation.check()
+            prompt = await self._assemble_prompt(0, cancellation)
+            result = await self._compact(prompt, "manual", cancellation, instructions=instructions)
+            if self._listener:
+                for notice in self._take_notices():
+                    self._listener(notice)
+            return result
+
+    def enter_plan_mode(self) -> bool:
+        self._require_idle()
+        if self.mode == "plan":
+            return False
+        self.set_mode("plan")
+        return True
+
+    def exit_plan_mode(self) -> AgentMode:
+        self._require_idle()
+        self.set_mode(self._pre_plan_mode)
+        return self.mode
 
     def set_mode(self, mode: AgentMode) -> None:
         if self._running:
             raise RuntimeError("Cannot change mode while AgentLoop is running.")
+        if mode == "plan" and self.mode != "plan":
+            self._pre_plan_mode = self.mode
         self._config.mode = mode
 
     def toggle_mode(self) -> AgentMode:
@@ -750,6 +948,22 @@ class AgentLoop:
                 raise
         else:
             events.put_nowait(event)
+
+    async def _rule_store(self) -> RuleStore:
+        if error := await self._load_permissions():
+            raise RuntimeError(error)
+        assert self._permissions is not None
+        return self._permissions.engine.store
+
+    async def list_permission_rules(self) -> tuple[PermissionRule, ...]:
+        return (await self._rule_store()).rules
+
+    async def add_local_allow_rule(self, rule_str: str) -> PermissionRule:
+        with self._exclusive_operation():
+            store = await self._rule_store()
+            rule = parse_rule(rule_str, "allow")
+            await asyncio.to_thread(store.add_local_allow, rule_str)
+            return rule
 
     async def _load_permissions(self) -> str | None:
         if self._permissions is None:

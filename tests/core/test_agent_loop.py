@@ -1282,3 +1282,200 @@ async def test_early_close_after_completion_still_extracts(tmp_path):
         await asyncio.wait_for(started.wait(), 1)
     finally:
         await agent.aclose()
+
+
+async def test_runtime_session_switch_resets_trackers_and_restores_usage(tmp_path):
+    from treejcode.config import MemoryConfig, SessionConfig
+    from treejcode.core import PostCompactContext, PromptContext
+    from treejcode.memory import MemoryCoordinator, MemoryStore
+    from treejcode.session import SessionManager
+
+    now = 1_700_000_000_000
+    security = SecurityConfig(global_config_dir=tmp_path / "global", sandbox_mode="off")
+    manager = SessionManager(tmp_path, security, SessionConfig(), clock=lambda: now)
+    original = await manager.create_session()
+    await original.append_message(Message.user_text("old"))
+    usage = TokenUsage(input_tokens=10, output_tokens=12)
+    await original.append_message(Message.assistant_text("answer"), usage)
+    now += 86_400_000 * 2
+    memory = MemoryCoordinator(FakeLLMClient(), MemoryStore(tmp_path, security, MemoryConfig()))
+    agent, client = _make_agent(tmp_path, [], memory_coordinator=memory, session_manager=manager)
+    prompt = PromptContext(tmp_path, "default", "plan.md", 0)
+    compactor = agent._compactor
+    provider = compactor.providers[0]
+    context = PostCompactContext(tmp_path, (), compactor.thresholds)
+    (tmp_path / "file").write_text("old file")
+    compactor.file_tracker.record_tool_access(
+        "ReadFile", {"path": "file"}, ToolContext(tmp_path), is_error=False
+    )
+    assert await provider.collect(context)
+    compactor.consecutive_failures = 100
+    compactor.token_tracker.record_api_usage(TokenUsage(input_tokens=99999), 0)
+    events = await agent.resume_session(original.session_id)
+    assert "hours ago" in events[0].message
+    assert not await provider.collect(context)
+    assert not agent.compaction_circuit_open and 0 < agent.estimated_context_tokens < 99999
+    assert memory.prompt_provider.get_reminders(prompt)[0].source == "stale_session"
+    snapshot = await agent.get_status_snapshot()
+    assert snapshot.session_path == original.path and snapshot.total_usage == usage
+    assert snapshot.message_count == 2 and snapshot.memory_count == 0
+    assert snapshot.cwd == tmp_path and snapshot.session_persisted
+    compactor.file_tracker.record_tool_access(
+        "ReadFile", {"path": "file"}, ToolContext(tmp_path), is_error=False
+    )
+    assert await provider.collect(context)
+    new = await agent.new_session()
+    assert new != original.session_id and agent.session_id == new
+    assert not await provider.collect(context)
+    assert not agent.conversation.messages and agent.conversation.total_usage == TokenUsage()
+    assert agent.estimated_context_tokens == 0
+    assert not memory.prompt_provider.get_reminders(prompt)
+    assert len(await agent.list_sessions()) == 2
+    with pytest.raises(ValueError, match="active session"):
+        await agent.delete_session(new)
+    assert await agent.delete_session(original.session_id)
+    assert not await agent.delete_session(original.session_id)
+    assert not client.requests
+
+
+async def test_failed_switch_preserves_active_session(tmp_path, monkeypatch):
+    from treejcode.config import SessionConfig
+    from treejcode.session import InvalidSessionIdError, SessionManager
+
+    manager = SessionManager(tmp_path, SecurityConfig(), SessionConfig())
+    agent, _ = _make_agent(tmp_path, [_FOLLOWUP], session_manager=manager)
+    first = await agent.new_session()
+    await _run(agent)
+    before = agent.conversation.messages
+    with pytest.raises(InvalidSessionIdError):
+        await agent.resume_session("../invalid")
+    with pytest.raises(FileNotFoundError):
+        await agent.resume_session("20000101-120000-abcd")
+
+    async def fail(**kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(manager, "create_session", fail)
+    with pytest.raises(OSError, match="disk full"):
+        await agent.new_session()
+    assert agent.session_id == first and agent.conversation.messages == before
+
+
+@pytest.mark.parametrize(
+    ("turns", "length", "strategy"), [(1, 40000, "deterministic_trim"), (12, 1400, "llm_summary")]
+)
+async def test_runtime_recovery_compacts_and_reports_damage(tmp_path, turns, length, strategy):
+    from treejcode.config import SessionConfig
+    from treejcode.session import SessionManager
+
+    manager = SessionManager(tmp_path, SecurityConfig(), SessionConfig())
+    old = await manager.create_session()
+    for _ in range(turns):
+        await old.append_message(Message.user_text("x" * length))
+        await old.append_message(Message.assistant_text("answer"))
+    with old.path.open("a") as stream:
+        stream.write("broken\n")
+    agent, client = _make_agent(
+        tmp_path,
+        [[TextDeltaEvent(delta="<summary>restored tasks</summary>"), _DONE]],
+        context_window_tokens=6000,
+        session_manager=manager,
+    )
+    await agent.new_session()
+    events = await agent.resume_session(old.session_id)
+    assert [e.type for e in events] == ["session_notice", "compaction_complete"]
+    assert "corrupted" in events[0].message
+    assert events[1].strategy == strategy
+    assert not await agent.initialize_session()
+    if strategy == "llm_summary":
+        assert "restored tasks" in agent.conversation.messages[0].text_content()
+        assert len(client.requests) == 1
+    else:
+        assert not client.requests
+
+
+async def test_command_guards_and_ephemeral_sessions(tmp_path):
+    agent, _ = _make_agent(tmp_path, [_FOLLOWUP], config=AgentConfig(mode="acceptEdits"))
+    old = agent.session_id
+    assert not agent.session_persistence_enabled and not agent.memory_enabled
+    assert await agent.new_session() != old
+    for call in (
+        agent.list_sessions,
+        lambda: agent.resume_session(old),
+        lambda: agent.delete_session(old),
+    ):
+        with pytest.raises(RuntimeError, match="--no-session"):
+            await call()
+    with pytest.raises(RuntimeError, match="Memory system is disabled"):
+        await agent.list_memories()
+    assert agent.enter_plan_mode() and not agent.enter_plan_mode()
+    assert agent.exit_plan_mode() == "acceptEdits"
+    async with aclosing(agent.run("work")) as stream:
+        await anext(stream)
+        for action in (agent.enter_plan_mode, agent.exit_plan_mode):
+            with pytest.raises(RuntimeError, match="running"):
+                action()
+        for call in (
+            agent.new_session,
+            agent.list_sessions,
+            lambda: agent.resume_session(old),
+            lambda: agent.delete_session(old),
+            lambda: agent.add_local_allow_rule("ReadFile"),
+        ):
+            with pytest.raises(RuntimeError, match="running"):
+                await call()
+    signal = asyncio.Event()
+    signal.set()
+    with pytest.raises(asyncio.CancelledError):
+        await agent.compact(cancel_event=signal)
+    assert not agent.is_running
+
+
+async def test_command_rules_memory_and_mcp_snapshot(tmp_path, monkeypatch):
+    from treejcode.config import MemoryConfig
+    from treejcode.core import PromptContext
+    from treejcode.mcp.manager import MCPManager
+    from treejcode.memory import MemoryCoordinator, MemoryEntry, MemoryStore
+
+    directory = tmp_path / "global"
+    directory.mkdir()
+    (directory / "config.yaml").write_text(
+        "mcp_servers:\n  demo: {command: unused, enabled: false}"
+    )
+    security = SecurityConfig(global_config_dir=directory, sandbox_mode="off")
+    store = MemoryStore(tmp_path, security, MemoryConfig())
+    memory = MemoryCoordinator(FakeLLMClient(), store)
+    registry = ToolRegistry()
+    setup_default_tools(registry)
+    registry.disable("Bash")
+    agent, client = _make_agent(
+        tmp_path,
+        [],
+        registry=registry,
+        mcp_manager=MCPManager(tmp_path, security),
+        memory_coordinator=memory,
+    )
+    await agent.init_mcp()
+    snapshot = await agent.get_status_snapshot()
+    assert (snapshot.enabled_tools_count, snapshot.registered_tools_count) == (5, 6)
+    assert snapshot.mcp_servers[0].name == "demo"
+    rule = await agent.add_local_allow_rule("Bash(pytest *)")
+    assert await agent.list_permission_rules() == (rule,)
+    entry = MemoryEntry(
+        filename="manual.md", name="tea", description="tea", body="tea", type="user"
+    )
+    prompt = PromptContext(tmp_path, agent.mode, agent.plan_file, 0)
+    assert (await agent.upsert_memory(entry)).added == ("manual.md",)
+    assert await agent.read_memory("manual.md") == entry
+    assert "manual.md" in memory.prompt_provider.get_reminders(prompt)[0].content
+    assert (await agent.get_status_snapshot()).memory_count == 1
+    assert await agent.delete_memory("manual.md")
+    assert not memory.prompt_provider.get_reminders(prompt)
+
+    def fail():
+        raise OSError
+
+    monkeypatch.setattr(store, "entries", fail)
+    assert (await agent.get_status_snapshot()).memory_count is None
+    assert not client.requests
+    await agent.aclose()

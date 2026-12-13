@@ -33,6 +33,9 @@ class MemoryPromptProvider:
             )
         self._snapshot = tuple(items)
 
+    def clear_stale_session_notice(self) -> None:
+        self._stale = ()
+
     def set_stale_session_notice(self, *, last_active_ms: int, elapsed_hours: float) -> None:
         date = datetime.fromtimestamp(last_active_ms / 1000, UTC).isoformat()
         self._stale = (

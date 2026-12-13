@@ -131,6 +131,13 @@ class ContextCompactor:
         self.consecutive_failures = 0
         self._original_request: str | None = None
 
+    def reset(self) -> None:
+        # Attachment providers retain the original tracker across sessions.
+        self.file_tracker.clear()
+        self.token_tracker.reset()
+        self.consecutive_failures = 0
+        self._original_request = None
+
     @property
     def circuit_open(self) -> bool:
         return self.consecutive_failures >= self.config.max_consecutive_failures
