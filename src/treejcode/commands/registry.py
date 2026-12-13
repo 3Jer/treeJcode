@@ -7,6 +7,7 @@ from threading import RLock
 from treejcode.commands.models import (
     Command,
     CommandConflictError,
+    CommandSource,
     CompletionCandidate,
     InvalidCommandNameError,
 )
@@ -50,6 +51,13 @@ class CommandRegistry:
                 for alias in command.aliases:
                     del self._aliases[alias]
             return command
+
+    def unregister_by_source(self, source: CommandSource) -> tuple[Command, ...]:
+        with self._lock:
+            removed = tuple(c for c in self._commands.values() if c.source == source)
+            for command in removed:
+                self.unregister(command.name)
+            return removed
 
     def find(self, name: str) -> Command | None:
         try:

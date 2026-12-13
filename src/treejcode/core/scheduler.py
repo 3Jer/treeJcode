@@ -65,7 +65,9 @@ async def execute_tool_batches(
         async def execute_timed(work: Callable[[], Awaitable[ToolResult]]) -> ToolResult:
             nonlocal duration
             start = time.monotonic()
-            timeout = config.tool_timeout_seconds
+            # Forked skills time each child tool separately. A parent deadline
+            # would also expire while the child is waiting for a human decision.
+            timeout = None if call.name == "LoadSkill" else config.tool_timeout_seconds
             try:
                 if timeout is None:
                     return await work()

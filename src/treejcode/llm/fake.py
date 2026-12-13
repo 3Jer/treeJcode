@@ -21,6 +21,7 @@ class FakeRequest:
     messages: tuple[Message, ...]
     tools: tuple[dict[str, Any], ...] | None = None
     max_tokens: int | None = None
+    model: str | None = None
 
 
 class FakeLLMClient:
@@ -48,6 +49,7 @@ class FakeLLMClient:
         messages: Sequence[Message],
         tools: Sequence[dict[str, Any]] | None = None,
         max_tokens: int | None = None,
+        model: str | None = None,
     ) -> AsyncGenerator[StreamEvent, None]:
         if self.closed:
             yield ErrorEvent(message="The fake client is closed.")
@@ -58,6 +60,7 @@ class FakeLLMClient:
                 tuple(message.model_copy(deep=True) for message in messages),
                 deepcopy(tuple(tools)) if tools is not None else None,
                 max_tokens,
+                model,
             )
         )
         if not self._responses:

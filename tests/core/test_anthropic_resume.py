@@ -40,6 +40,7 @@ async def test_anthropic_followup_serializes_interrupted_thinking_history(tmp_pa
         conversation,
         ToolRegistry(),
         ToolContext(cwd=tmp_path),
+        enable_skills=False,
         security_config=SecurityConfig(sandbox_mode="off", global_config_dir=tmp_path / "global"),
     )
     cancel = asyncio.Event()

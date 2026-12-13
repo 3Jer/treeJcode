@@ -18,7 +18,8 @@ def test_defaults_are_independent():
     first.unregister("help")
     assert not first.find("?") and second.find("?").name == "help"
     assert len(second.list_commands(include_hidden=True)) == 11
-    assert second.find("c").cancellable and second.find("review").type == "prompt"
+    assert second.find("c").cancellable and second.find("skills").type == "local"
+    assert second.find("review") is None
 
 
 async def test_help(dispatch, ui, client):

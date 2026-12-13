@@ -1,5 +1,6 @@
 """Tool registration, parameter validation and middleware dispatch."""
 
+from collections.abc import Callable
 from functools import partial
 from types import MappingProxyType
 from typing import Any
@@ -24,6 +25,15 @@ class ToolRegistry:
         self._tools: dict[str, Tool] = {}
         self._enabled: set[str] = set()
         self._middleware: list[ToolMiddleware] = []
+
+    def scoped(self, allowed: Callable[[str], bool]) -> "ToolRegistry":
+        """Share tools and middleware, isolating registrations and enabled flags."""
+        view = ToolRegistry()
+        for name, tool in self._tools.items():
+            if allowed(name):
+                view.register(tool, enabled=self.is_enabled(name))
+        view._middleware = self._middleware.copy()
+        return view
 
     def register(self, tool: Tool, *, enabled: bool = True) -> None:
         if tool.name in self._tools:

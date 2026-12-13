@@ -2,6 +2,7 @@
 
 import re
 import shlex
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,7 @@ from treejcode.security.path_sandbox import (
     PathResolutionError,
     allowed_roots,
     is_sensitive_target,
+    is_skill_write_target,
     resolve_sandbox_path,
 )
 from treejcode.security.rules import RuleStore, matches_pattern, parse_rule
@@ -42,9 +44,20 @@ _SAFE_COMMAND_PREFIX = re.compile(r"[\w./+-]+(?: [\w./+-]+)?")
 class PermissionEngine:
     """Evaluate L0–L4 against a workspace's configuration and learned rules."""
 
-    def __init__(self, store: RuleStore, *, plan_file: str = "plan.md") -> None:
+    def __init__(
+        self,
+        store: RuleStore,
+        *,
+        plan_file: str = "plan.md",
+        read_only_roots: Callable[[], Sequence[Path]] | Sequence[Path] = (),
+    ) -> None:
         self.store = store
         self._plan_file = plan_file
+        self._read_only_roots = read_only_roots
+
+    def _effective_read_only_roots(self, cwd: Path) -> tuple[Path, ...]:
+        roots = self._read_only_roots
+        return tuple(cwd / root for root in (roots() if callable(roots) else roots))
 
     def evaluate(
         self,
@@ -59,6 +72,7 @@ class PermissionEngine:
         path = params.get("path", "." if tool.name in SEARCH_TOOLS else None)
         target = None
         out_of_sandbox = False
+        skill_write = False
         try:
             if isinstance(path, str) and (tool.category == "write" or tool.name in FILE_TOOLS):
                 target = resolve_sandbox_path(path, ctx.cwd)
@@ -68,6 +82,8 @@ class PermissionEngine:
                     return PermissionDecision(
                         "deny", "sensitive_path", f"Refused write to protected path {path!r}."
                     )
+                if tool.category == "write":
+                    skill_write = is_skill_write_target(path, target, ctx.cwd, self.store.config)
             if (
                 tool.name == "Bash"
                 and isinstance(command := params.get("command"), str)
@@ -79,10 +95,10 @@ class PermissionEngine:
                     f"Refused dangerous command matching safety blacklist ({label}): {command}",
                 )
             if target is not None and tool.name in FILE_TOOLS and mode != "bypassPermissions":
-                out_of_sandbox = not any(
-                    target.is_relative_to(root)
-                    for root in allowed_roots(ctx.cwd, self.store.config)
-                )
+                roots = allowed_roots(ctx.cwd, self.store.config)
+                if tool.category == "read":
+                    roots += self._effective_read_only_roots(ctx.cwd)
+                out_of_sandbox = not any(target.is_relative_to(root) for root in roots)
             rule = self.store.match(tool.name, params, resolved_path=target)
             if mode == "plan" and tool.category == "write":
                 plan_target = resolve_sandbox_path(self._plan_file, ctx.cwd)
@@ -97,10 +113,6 @@ class PermissionEngine:
                 "deny", "rule", f"Matched deny rule {rule.rule}.", matched_rule=rule.rule
             )
         rewritten = {**params, "path": str(target)} if target is not None else None
-        if mode == "bypassPermissions":
-            return PermissionDecision(
-                "allow", "mode", "Allowed by bypassPermissions mode.", rewritten_params=rewritten
-            )
         if (
             mode == "plan"
             and tool.category != "read"
@@ -116,6 +128,19 @@ class PermissionEngine:
                 "mode",
                 f"Tool '{tool.name}' is not allowed in plan mode for this input. "
                 f"Plan mode only allows writing to '{self._plan_file}'.",
+            )
+        if skill_write:
+            return PermissionDecision(
+                "ask",
+                "sensitive_path",
+                f"Writing to protected skills directory {path!r} requires explicit confirmation.",
+                suggested_rule=None,
+                rewritten_params=rewritten,
+                out_of_sandbox=True,
+            )
+        if mode == "bypassPermissions":
+            return PermissionDecision(
+                "allow", "mode", "Allowed by bypassPermissions mode.", rewritten_params=rewritten
             )
         if out_of_sandbox:
             return PermissionDecision(

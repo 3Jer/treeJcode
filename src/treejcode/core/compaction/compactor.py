@@ -114,9 +114,11 @@ class ContextCompactor:
         cwd: Path,
         config: CompactionConfig,
         context_window_tokens: int,
+        model_override: str | None = None,
         attachment_providers: Sequence[PostCompactAttachmentProvider] | None = None,
     ) -> None:
         self.client = client
+        self._model_override = model_override
         self.conversation = conversation
         self.config = config
         self.cwd = cwd
@@ -387,6 +389,7 @@ class ContextCompactor:
                 messages=request.messages,
                 tools=request.tools,
                 max_tokens=self.thresholds.summary_reserve,
+                model=self._model_override,
             )
             text = []
             invalid = False

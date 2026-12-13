@@ -36,9 +36,10 @@ class AnthropicClient(HTTPStreamingClient):
         messages: Sequence[Message],
         tools: Sequence[dict[str, Any]] | None = None,
         max_tokens: int | None = None,
+        model: str | None = None,
     ) -> AsyncGenerator[StreamEvent, None]:
         payload: dict[str, Any] = {
-            "model": self.model_name,
+            "model": model or self.model_name,
             "max_tokens": self.effective_max_tokens(max_tokens),
             "stream": True,
             "messages": [_serialize_message(message) for message in messages],

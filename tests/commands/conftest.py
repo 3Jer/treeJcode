@@ -7,33 +7,6 @@ from treejcode.session.manager import ConversationManager
 from treejcode.tools import ToolContext, ToolRegistry
 
 
-class FakeUIController:
-    def __init__(self):
-        self.notices = []
-        self.prompts = []
-        self.actions = []
-
-    def add_system_message(self, text, *, level="info"):
-        self.notices.append((text, level))
-
-    async def clear_transcript(self):
-        self.actions.append("clear")
-
-    async def sync_transcript(self):
-        self.actions.append("sync")
-
-    def send_user_message(self, prompt, *, display_text=None):
-        self.prompts.append((prompt, display_text))
-
-    def refresh_status(self):
-        self.actions.append("refresh")
-
-
-@pytest.fixture
-def ui():
-    return FakeUIController()
-
-
 @pytest.fixture
 def client():
     return FakeLLMClient()
@@ -56,6 +29,7 @@ def dispatch(agent, ui):
 
     async def run(text, *, target=agent, cancel_event=None):
         dispatcher = commands.CommandDispatcher(commands.create_default_registry())
+        await target.init_skills(dispatcher.registry)
         parsed = commands.parse_command(text)
         assert parsed is not None
         await dispatcher.dispatch(parsed, agent=target, ui=ui, cancel_event=cancel_event)
