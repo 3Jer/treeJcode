@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from os.path import commonprefix
@@ -69,11 +70,13 @@ class _AppUIController:
 
     def __init__(self, app: TreeJCodeApp) -> None:
         self.app = app
+        self.pending_skill: tuple[str, str, str | None] | None = None
         self.pending_prompt: tuple[str, str | None] | None = None
 
     def add_system_message(self, text: str, *, level: NoticeLevel = "info") -> None:
         if level == "error":
             self.pending_prompt = None
+            self.pending_skill = None
         if not self.app._shutting_down:
             style = {"info": "dim", "warning": "yellow", "error": "bold red"}[level]
             self.app._show_notice(text, style=style)
@@ -87,6 +90,11 @@ class _AppUIController:
 
     def send_user_message(self, prompt: str, *, display_text: str | None = None) -> None:
         self.pending_prompt = (prompt, display_text)
+
+    def invoke_skill(
+        self, skill_name: str, args: str = "", *, display_text: str | None = None
+    ) -> None:
+        self.pending_skill = (skill_name, args, display_text)
 
     def refresh_status(self) -> None:
         if not self.app._shutting_down:
@@ -178,6 +186,7 @@ class TreeJCodeApp(App[None]):
                 )
         self.agent.set_background_event_listener(self._background_notice)
         events = await self.agent.initialize_session()
+        await self.agent.init_skills(self.command_registry)
         await self._mount_history()
         for event in events:
             self._render_event(event, _Reply(self.agent.conversation.total_usage))
@@ -261,22 +270,39 @@ class TreeJCodeApp(App[None]):
         self._handoff(controller)
 
     def _handoff(self, controller: _AppUIController) -> None:
-        if controller.pending_prompt and not self._shutting_down:
+        if self._shutting_down:
+            return
+        if controller.pending_skill:
+            name, args, display = controller.pending_skill
+            self._start_skill_turn(name, args, display_text=display)
+        elif controller.pending_prompt:
             prompt, display = controller.pending_prompt
             self._start_agent_turn(prompt, display_text=display)
 
     def _start_agent_turn(self, text: str, *, display_text: str | None = None) -> None:
+        reply = self._begin_reply(display_text or text)
+        stream = self.agent.run(text, cancel_event=reply.cancel_event)
+        reply.task = asyncio.create_task(self._consume_reply(stream, reply))
+
+    def _start_skill_turn(self, name: str, args: str, *, display_text: str | None = None) -> None:
+        reply = self._begin_reply(display_text or f"/{name} {args}".strip())
+        stream = self.agent.run_skill(
+            name, args, display_text=display_text, cancel_event=reply.cancel_event
+        )
+        reply.task = asyncio.create_task(self._consume_reply(stream, reply))
+
+    def _begin_reply(self, text: str) -> _Reply:
         self.query_one(ChatInput).read_only = True
-        user = Message.user_text(display_text or text)
+        user = Message.user_text(text)
         self._mount_in_transcript(MessageView(user.role, user.content))
         reply = _Reply(usage=self.agent.conversation.total_usage)
         self._reply = reply
         self._update_status(reply.usage, reply.state)
-        reply.task = asyncio.create_task(self._consume_reply(text, reply))
+        return reply
 
-    async def _consume_reply(self, text: str, reply: _Reply) -> None:
+    async def _consume_reply(self, stream: AsyncGenerator[AgentEvent, None], reply: _Reply) -> None:
         try:
-            async with aclosing(self.agent.run(text, cancel_event=reply.cancel_event)) as stream:
+            async with aclosing(stream):
                 async for event in stream:
                     if not self._shutting_down:
                         self._render_event(event, reply)

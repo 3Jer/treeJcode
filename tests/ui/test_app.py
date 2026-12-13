@@ -112,7 +112,7 @@ async def test_live_thinking_then_reply_and_multiturn_history(tmp_path):
             "assistant",
             "user",
         ]
-        assert client.requests[1].messages[0].text_content() == "First question"
+        assert client.requests[1].messages[0].content[-1].text == "First question"
         assert client.requests[1].messages[1].text_content() == "First answer [literal]"
         assert client.requests[1].messages[1].content[0].signature == "signed"
         assert client.requests[1].messages[2].text_content() == "Follow-up question"
@@ -138,7 +138,7 @@ async def test_newline_key_inserts_at_cursor_and_only_enter_submits(tmp_path, ke
 
         await pilot.press("enter")
         await pilot.pause()
-        assert client.requests[0].messages[0].text_content() == "a\nb"
+        assert client.requests[0].messages[0].content[-1].text == "a\nb"
         assert area.text == ""
 
 
@@ -162,7 +162,7 @@ async def test_escape_cancels_stream_keeps_app_open_and_allows_next_turn(tmp_pat
     client = FakeLLMClient([reply(), [TextDeltaEvent(delta="New answer"), MessageDoneEvent()]])
     conversation = ConversationManager()
     async with TreeJCodeApp(
-        _agent(client, tmp_path, conversation=conversation)
+        _agent(client, tmp_path, conversation=conversation, enable_skills=False)
     ).run_test() as pilot:
         await _send(pilot, "Interrupted question")
         await asyncio.wait_for(waiting.wait(), timeout=2)
@@ -406,7 +406,8 @@ async def test_shift_tab_toggles_mode_only_while_idle(tmp_path):
         await _send(pilot, "Follow up")
         await pilot.pause()
         assert client.requests[0].system_prompt == client.requests[1].system_prompt
-        assert client.requests[1].messages[-1] == Message.user_text("Follow up")
+        assert client.requests[1].messages[-1].content[-1].text == "Follow up"
+        assert "Plan Mode is active" not in client.requests[1].messages[-1].text_content()
 
 
 async def test_escape_interrupts_tool_and_allows_a_followup(tmp_path):
@@ -596,7 +597,10 @@ async def test_mcp_startup_shows_dim_failure_and_keeps_healthy_tools(tmp_path, l
             await _send(pilot, "Question")
             await pilot.pause()
             assert "Ready" in _transcript(pilot)
-            assert [schema["name"] for schema in client.requests[0].tools] == ["mcp__notes__lookup"]
+            assert [schema["name"] for schema in client.requests[0].tools] == [
+                "LoadSkill",
+                "mcp__notes__lookup",
+            ]
     finally:
         await manager.aclose()
 
@@ -875,7 +879,7 @@ async def test_slash_custom_registry_lcp_and_deferred_work(tmp_path):
         await pilot.pause()
         text = _transcript(pilot)
         assert text.index("handler finished") < text.index("custom answer")
-        assert client.requests[0].messages[-1].text_content() == "custom prompt"
+        assert client.requests[0].messages[-1].content[-1].text == "custom prompt"
 
 
 @pytest.mark.parametrize("outcome", ["failed", "background_failed", "cancelled"])
@@ -994,3 +998,105 @@ async def test_resume_locks_input_during_recovery_compaction(tmp_path):
         assert observed == [True]
         assert not app.query_one(ChatInput).read_only
         assert "restored" in _transcript(pilot) and "State: Idle" in _status(pilot)
+
+
+async def test_skill_turn(tmp_path):
+    from treejcode.tools import setup_default_tools
+    from treejcode.ui.app import TreeJCodeApp
+    from treejcode.ui.widgets import ChatInput, CommandSuggestions
+
+    client = FakeLLMClient(
+        [
+            [TextDeltaEvent(delta=text), MessageDoneEvent()]
+            for text in ("prior", "report", "answer", "commit message")
+        ]
+    )
+    agent = _agent(client, tmp_path, registry=setup_default_tools(ToolRegistry()))
+    async with TreeJCodeApp(agent).run_test() as pilot:
+        area = pilot.app.query_one(ChatInput)
+        area.set_input_text("/sk")
+        await pilot.press("tab")
+        assert "/skill-creator" in str(pilot.app.query_one(CommandSuggestions).content)
+        area.set_input_text("/rev")
+        await pilot.press("tab")
+        assert area.text == "/review "
+        for text in ("private", "/review 重点看并发", "follow", "/commit notes"):
+            await _send(pilot, text)
+            await pilot.pause()
+        _, review, follow, commit = client.requests
+        assert len(review.messages) == 1
+        assert "补充关注点：重点看并发" in review.messages[0].text_content()
+        assert [m.text_content() for m in follow.messages[-3:]] == [
+            "/review 重点看并发",
+            "report",
+            "follow",
+        ]
+        assert 'name="commit"' in commit.messages[-1].text_content()
+        assert {s["name"] for s in commit.tools} == {"Bash", "ReadFile", "Glob", "Grep"}
+        assert "/commit notes" in _transcript(pilot)
+
+
+async def test_skill_creator(tmp_path):
+    from treejcode.tools import setup_default_tools
+    from treejcode.ui.app import TreeJCodeApp
+    from treejcode.ui.widgets import PermissionPromptView
+
+    path = ".treejcode/skills/generated.md"
+    body = "---\nname: generated\ndescription: test skill\n---\nCustom SOP"
+    client = FakeLLMClient(
+        [
+            [
+                ToolUseEvent(id="w", name="WriteFile", input={"path": path, "content": body}),
+                MessageDoneEvent(stop_reason="tool_use"),
+            ],
+            [TextDeltaEvent(delta="Created"), MessageDoneEvent()],
+            [TextDeltaEvent(delta="Ran"), MessageDoneEvent()],
+        ]
+    )
+    agent = _agent(
+        client,
+        tmp_path,
+        registry=setup_default_tools(ToolRegistry()),
+        config=AgentConfig(mode="bypassPermissions"),
+        interactive_permissions=True,
+    )
+    async with TreeJCodeApp(agent).run_test(size=(95, 32)) as pilot:
+        await _send(pilot, "/skill-creator")
+        await pilot.pause()
+        prompt = pilot.app.query_one(PermissionPromptView)
+        panel = str(prompt.query_one("#permission-details").content)
+        assert "Allow once" in panel and "Always allow" not in panel
+        assert not (tmp_path / path).exists()
+        await pilot.press("y")
+        await pilot.pause()
+        assert (tmp_path / path).read_text() == body
+        assert not pilot.app.command_registry.find("generated")
+        await _send(pilot, "/skills reload")
+        await _send(pilot, "/generated")
+        await pilot.pause()
+        assert "Custom SOP" in client.requests[-1].messages[-1].text_content()
+        assert "Ran" in _transcript(pilot)
+
+
+async def test_escape_cancels_review(tmp_path):
+    from treejcode.ui.app import TreeJCodeApp
+
+    started = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def script():
+        try:
+            started.set()
+            await asyncio.Future()
+            yield MessageDoneEvent()
+        finally:
+            closed.set()
+
+    agent = _agent(FakeLLMClient([script()]), tmp_path)
+    async with TreeJCodeApp(agent).run_test() as pilot:
+        await _send(pilot, "/review")
+        await asyncio.wait_for(started.wait(), 2)
+        await pilot.press("escape")
+        await asyncio.wait_for(closed.wait(), 2)
+        await pilot.pause()
+        assert "[Cancelled]" in _transcript(pilot) and not agent.conversation.messages

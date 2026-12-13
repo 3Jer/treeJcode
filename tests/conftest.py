@@ -77,3 +77,34 @@ for line in sys.stdin:
         encoding="utf-8",
     )
     return settings
+
+
+class FakeUIController:
+    def __init__(self):
+        self.notices = []
+        self.prompts = []
+        self.skills = []
+        self.actions = []
+
+    def add_system_message(self, text, *, level="info"):
+        self.notices.append((text, level))
+
+    async def clear_transcript(self):
+        self.actions.append("clear")
+
+    async def sync_transcript(self):
+        self.actions.append("sync")
+
+    def send_user_message(self, prompt, *, display_text=None):
+        self.prompts.append((prompt, display_text))
+
+    def invoke_skill(self, skill_name, args="", *, display_text=None):
+        self.skills.append((skill_name, args, display_text))
+
+    def refresh_status(self):
+        self.actions.append("refresh")
+
+
+@pytest.fixture
+def ui():
+    return FakeUIController()

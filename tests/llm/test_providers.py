@@ -451,3 +451,22 @@ async def test_fake_override():
         and fake.thinking_enabled
         and fake.thinking_budget == 900
     )
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "openai"])
+async def test_model_override(provider):
+    from treejcode.llm.base import create_llm_client
+
+    models = []
+
+    def handle(request):
+        models.append(json.loads(request.content)["model"])
+        return httpx.Response(200, text="data: [DONE]\n\n")
+
+    config = LLMConfig(provider=provider, api_key="test", model="normal")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        client = create_llm_client(config, http_client=http)
+        for model in ("fork", None):
+            async for _ in client.stream_chat(system_prompt=None, messages=[], model=model):
+                pass
+    assert models == ["fork", "normal"]

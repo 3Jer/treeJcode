@@ -94,6 +94,7 @@ def test_main_wires_agent_config_and_default_tools(
             "Bash",
             "Glob",
             "Grep",
+            "LoadSkill",
         }
 
     monkeypatch.setattr(cli, "create_llm_client", create_client)
@@ -115,6 +116,7 @@ def test_cli_passes_same_sandbox_to_tools_and_interactive_agent(monkeypatch):
     from treejcode import cli
 
     monkeypatch.setenv("TREEJCODE_API_KEY", "synthetic-test-key")
+    monkeypatch.setenv("TREEJCODE_SKILLS_ENABLED", "false")
     wired = {}
 
     def setup(registry, *, bash_command_wrapper):
@@ -135,6 +137,7 @@ def test_cli_passes_same_sandbox_to_tools_and_interactive_agent(monkeypatch):
     assert cli.main() == 0
     assert wired["sandbox"] is wired["wrapper"]
     assert wired["interactive_permissions"] is True
+    assert not wired["skill_config"].enabled
     assert wired["security_config"].sandbox_mode == "off"
 
 

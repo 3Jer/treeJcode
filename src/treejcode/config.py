@@ -203,7 +203,25 @@ _MEMORY_ENV_FIELDS = {
 }
 
 
+_SKILL_ENV_FIELDS = {
+    "enabled": "TREEJCODE_SKILLS_ENABLED",
+    "fork_max_iterations": "TREEJCODE_SKILL_FORK_MAX_ITERATIONS",
+}
+
+
+class SkillConfig(BaseModel):
+    enabled: bool = True
+    max_body_bytes: int = Field(default=65_536, ge=1024)
+    max_description_chars: int = Field(default=240, ge=32)
+    catalog_max_chars: int = Field(default=8_000, ge=500)
+    max_resource_files: int = Field(default=50, ge=1)
+    fork_max_iterations: int = Field(default=20, ge=1)
+    reinject_skill_max_tokens: int = Field(default=5_000, ge=256)
+    reinject_total_max_tokens: int = Field(default=15_000, ge=512)
+
+
 class AppConfig(BaseModel):
+    skills: SkillConfig = Field(default_factory=SkillConfig)
     session: SessionConfig = Field(default_factory=SessionConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     llm: LLMConfig
@@ -240,6 +258,13 @@ class AppConfig(BaseModel):
             field: settings[key] for field, key in _SECURITY_ENV_FIELDS.items() if key in settings
         }
         return cls(
+            skills=SkillConfig.model_validate(
+                {
+                    field: settings[key]
+                    for field, key in _SKILL_ENV_FIELDS.items()
+                    if key in settings
+                }
+            ),
             session=SessionConfig.model_validate(
                 {
                     field: settings[key]

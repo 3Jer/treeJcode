@@ -86,6 +86,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         tool_context=ToolContext(cwd=cwd),
         config=app_config.agent,
         compaction_config=app_config.compaction,
+        skill_config=app_config.skills,
         context_window_tokens=config.context_window_tokens,
         base_system_prompt=config.system_prompt,
         security_config=app_config.security,

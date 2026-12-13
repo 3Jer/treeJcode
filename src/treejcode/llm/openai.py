@@ -35,6 +35,7 @@ class OpenAIClient(HTTPStreamingClient):
         messages: Sequence[Message],
         tools: Sequence[dict[str, Any]] | None = None,
         max_tokens: int | None = None,
+        model: str | None = None,
     ) -> AsyncGenerator[StreamEvent, None]:
         wire_messages: list[dict[str, Any]] = []
         if system_prompt:
@@ -42,7 +43,7 @@ class OpenAIClient(HTTPStreamingClient):
         for message in messages:
             wire_messages.extend(_wire_messages(message))
         payload: dict[str, Any] = {
-            "model": self.model_name,
+            "model": model or self.model_name,
             "max_tokens": self.effective_max_tokens(max_tokens),
             "stream": True,
             "stream_options": {"include_usage": True},

@@ -114,7 +114,7 @@ async def test_streams_thinking_text_and_usage_before_committing_turn(tmp_path):
     assert (final.finish_reason, final.iterations, final.final_text) == ("completed", 1, "Answer")
     assert final.total_usage.total_tokens == 8
     assert agent.conversation.messages[1].content[0].signature == "signed"
-    assert client.requests[0].tools is None
+    assert [s["name"] for s in client.requests[0].tools] == ["LoadSkill"]
     assert str(tmp_path) in client.requests[0].system_prompt
     assert "OfflineOS" in client.requests[0].system_prompt
     next_events = await _run(agent, "Follow up")
@@ -152,7 +152,7 @@ async def test_four_turn_react_flow_updates_history_and_enabled_schemas(tmp_path
     assert [len(request.messages) for request in client.requests] == [1, 3, 5, 7]
     assert all(
         [schema["name"] for schema in request.tools]
-        == ["ReadFile", "WriteFile", "EditFile", "Glob", "Grep"]
+        == ["ReadFile", "WriteFile", "EditFile", "Glob", "Grep", "LoadSkill"]
         for request in client.requests
     )
     assert [block.tool_use_id for block in _result_blocks(client.requests[2].messages[-1])] == [
@@ -403,6 +403,7 @@ async def test_close_while_result_pending_keeps_completed_peer_and_cancels_slow_
     slow_started = asyncio.Event()
     slow_closed = asyncio.Event()
     peer_completed = asyncio.Event()
+    release_peer = asyncio.Event()
 
     async def execute(params, ctx):
         if params["value"] == "slow":
@@ -413,6 +414,7 @@ async def test_close_while_result_pending_keeps_completed_peer_and_cancels_slow_
                 slow_closed.set()
         await slow_started.wait()
         if params["value"] == "peer":
+            await release_peer.wait()
             peer_completed.set()
         return ToolResult(content=params["value"])
 
@@ -434,6 +436,7 @@ async def test_close_while_result_pending_keeps_completed_peer_and_cancels_slow_
         async for event in stream:
             if event.type == "tool_result":
                 assert event.tool_use_id == "fast"
+                release_peer.set()
                 await asyncio.wait_for(peer_completed.wait(), 2)
                 break
     assert slow_closed.is_set()
@@ -559,7 +562,7 @@ async def test_prompt_snapshots_environment_and_projects_mode_and_custom_reminde
 
     assert collected == [(tmp_path, "OfflineOS")]
     assert contexts == [
-        PromptContext(tmp_path, mode, "plan.md", iteration, ("Probe",))
+        PromptContext(tmp_path, mode, "plan.md", iteration, ("Probe", "LoadSkill"))
         for mode, iteration in (("default", 1), ("plan", 1), ("plan", 2), ("default", 1))
     ]
     assert len({request.system_prompt for request in client.requests}) == 1
@@ -627,6 +630,7 @@ async def test_explicit_pipeline_and_environment_are_used_directly(tmp_path, mon
     agent = AgentLoop(
         *args,
         prompt_pipeline=pipeline,
+        enable_skills=False,
         environment=environment,
         config=AgentConfig(mode="plan"),
         security_config=SecurityConfig(sandbox_mode="off", global_config_dir=tmp_path / "global"),
@@ -951,7 +955,7 @@ async def test_mcp_deferred_tool_is_visible_next_turn_and_uses_permission_pipeli
         assert "<system-reminder>" in first.messages[0].text_content()
         assert name in first.messages[0].text_content()
         assert name in {schema["name"] for schema in second.tools}
-        assert "<system-reminder>" not in second.messages[0].text_content()
+        assert name not in second.messages[0].text_content()
 
         results = {event.tool_use_id: event for event in events if event.type == "tool_result"}
         assert results["invalid"].is_error and "missing required" in results["invalid"].content
@@ -1457,7 +1461,7 @@ async def test_command_rules_memory_and_mcp_snapshot(tmp_path, monkeypatch):
     )
     await agent.init_mcp()
     snapshot = await agent.get_status_snapshot()
-    assert (snapshot.enabled_tools_count, snapshot.registered_tools_count) == (5, 6)
+    assert (snapshot.enabled_tools_count, snapshot.registered_tools_count) == (6, 7)
     assert snapshot.mcp_servers[0].name == "demo"
     rule = await agent.add_local_allow_rule("Bash(pytest *)")
     assert await agent.list_permission_rules() == (rule,)

@@ -90,6 +90,7 @@ class LLMClient(Protocol):
         messages: Sequence[Message],
         tools: Sequence[dict[str, Any]] | None = None,
         max_tokens: int | None = None,
+        model: str | None = None,
     ) -> AsyncIterator[StreamEvent]: ...
 
     async def aclose(self) -> None: ...

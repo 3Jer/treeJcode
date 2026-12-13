@@ -8,7 +8,7 @@ from treejcode.security.models import SecurityConfig
 
 FILE_TOOLS = frozenset({"ReadFile", "WriteFile", "EditFile", "Glob", "Grep"})
 SEARCH_TOOLS = frozenset({"Glob", "Grep"})
-SENSITIVE_NAMES = (
+HARD_SENSITIVE_NAMES = (
     "config.json",
     "config.yaml",
     "config.yml",
@@ -16,8 +16,11 @@ SENSITIVE_NAMES = (
     "permissions.local.json",
     "permissions.yaml",
     "permissions.local.yaml",
-    "skills",
 )
+
+
+SKILL_DIR_NAME = "skills"
+SENSITIVE_NAMES = (*HARD_SENSITIVE_NAMES, SKILL_DIR_NAME)
 
 
 class PathResolutionError(ValueError):
@@ -65,20 +68,27 @@ def sensitive_targets(cwd: Path, config: SecurityConfig) -> tuple[Path, ...]:
     return tuple(root / name for root in config_roots(cwd, config) for name in SENSITIVE_NAMES)
 
 
-def is_sensitive_target(raw_path: str, resolved: Path, cwd: Path, config: SecurityConfig) -> bool:
-    """Protect sensitive path names and the canonical destinations of their links."""
+def _matches_protected_path(
+    raw_path: str, resolved: Path, cwd: Path, config: SecurityConfig, names: tuple[str, ...]
+) -> bool:
     lexical = Path(os.path.normpath(cwd / os.path.expanduser(raw_path)))
     for root in config_roots(cwd, config):
         canonical_root = resolve_sandbox_path(str(root), cwd)
-        for name in SENSITIVE_NAMES:
-            paths = (root / name, canonical_root / name)
+        for name in names:
+            canonical = canonical_root / name
+            paths = (root / name, canonical, resolve_sandbox_path(str(canonical), cwd))
             if any(
-                candidate == path or (name == "skills" and candidate.is_relative_to(path))
+                candidate == path or (name == SKILL_DIR_NAME and candidate.is_relative_to(path))
                 for candidate in (lexical, resolved)
                 for path in paths
             ):
                 return True
-            target = resolve_sandbox_path(str(paths[1]), cwd)
-            if resolved == target or (name == "skills" and resolved.is_relative_to(target)):
-                return True
     return False
+
+
+def is_sensitive_target(raw_path: str, resolved: Path, cwd: Path, config: SecurityConfig) -> bool:
+    return _matches_protected_path(raw_path, resolved, cwd, config, HARD_SENSITIVE_NAMES)
+
+
+def is_skill_write_target(raw_path: str, resolved: Path, cwd: Path, config: SecurityConfig) -> bool:
+    return _matches_protected_path(raw_path, resolved, cwd, config, (SKILL_DIR_NAME,))

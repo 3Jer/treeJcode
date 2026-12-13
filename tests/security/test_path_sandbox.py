@@ -82,8 +82,6 @@ def test_all_file_tools_require_approval_for_outside_path(policy, name):
         "permissions.local.json",
         "permissions.yaml",
         "permissions.local.yaml",
-        "skills",
-        "skills/nested/foo.md",
     ],
 )
 @pytest.mark.parametrize("scope", ["project", "global"])
@@ -134,3 +132,108 @@ def test_tilde_uses_home(policy, monkeypatch):
     _, ctx, _ = policy
     monkeypatch.setenv("HOME", str(ctx.cwd))
     assert resolve_sandbox_path("~/project.txt", Path("/")) == ctx.cwd / "project.txt"
+
+
+@pytest.mark.parametrize("mode", ["default", "acceptEdits", "bypassPermissions", "plan"])
+@pytest.mark.parametrize("tool", ["WriteFile", "EditFile"])
+def test_skill_writes(policy, mode, tool):
+    from treejcode.security.engine import PermissionEngine
+    from treejcode.security.rules import RuleStore
+
+    registry, ctx, config = policy
+    store = RuleStore(ctx.cwd, config)
+    store.add_local_allow(f"{tool}(*)")
+    engine = PermissionEngine(store)
+    root = ctx.cwd / ".treejcode/skills"
+    root.mkdir(exist_ok=True)
+    (ctx.cwd / "alias").symlink_to(root)
+    real = ctx.cwd / "redirected"
+    real.mkdir()
+    (config.global_config_dir).mkdir(exist_ok=True)
+    (config.global_config_dir / "skills").symlink_to(real)
+    for path in (
+        root,
+        root / "nested/foo.md",
+        "alias/x",
+        "redirected/x",
+        config.global_config_dir / "skills/y",
+    ):
+        d = engine.evaluate(
+            registry.get(tool), {"path": str(path)}, ctx, mode, sandbox_auto_allow_active=True
+        )
+        if mode == "plan":
+            assert (d.action, d.layer) == ("deny", "mode")
+        else:
+            assert (d.action, d.layer) == ("ask", "sensitive_path")
+            assert d.out_of_sandbox and d.suggested_rule is None
+
+
+def test_skill_explicit_deny(policy):
+    from treejcode.security.engine import PermissionEngine
+    from treejcode.security.rules import RuleStore
+
+    registry, ctx, config = policy
+    config.global_config_dir.mkdir()
+    (config.global_config_dir / "permissions.json").write_text(
+        '{"rules":[{"rule":"WriteFile(*)","effect":"deny"}]}'
+    )
+    d = PermissionEngine(RuleStore(ctx.cwd, config)).evaluate(
+        registry.get("WriteFile"),
+        {"path": ".treejcode/skills/a.md"},
+        ctx,
+        "bypassPermissions",
+        sandbox_auto_allow_active=False,
+    )
+    assert (d.action, d.layer) == ("deny", "rule")
+
+
+@pytest.mark.parametrize("tool", ["ReadFile", "Glob", "Grep"])
+def test_read_roots(policy, tool):
+    from treejcode.security.engine import PermissionEngine
+    from treejcode.security.rules import RuleStore
+
+    registry, ctx, config = policy
+    root = config.global_config_dir / "skills/a"
+    root.mkdir(parents=True)
+    (root / "escape").symlink_to(ctx.cwd.parent / "outside")
+    roots = [root]
+    engine = PermissionEngine(RuleStore(ctx.cwd, config), read_only_roots=lambda: roots)
+
+    def decision(file):
+        return engine.evaluate(
+            registry.get(tool),
+            {"path": str(root / file)},
+            ctx,
+            "default",
+            sandbox_auto_allow_active=False,
+        )
+
+    assert decision("file").action == "allow"
+    assert decision("escape").out_of_sandbox
+    roots.clear()
+    assert decision("file").out_of_sandbox
+
+
+async def test_no_persistent_skill_approval(policy):
+    from treejcode.security.engine import PermissionEngine
+    from treejcode.security.middleware import PermissionMiddleware
+    from treejcode.security.rules import RuleStore
+
+    registry, ctx, config = policy
+
+    class Handler:
+        async def request_approval(self, request):
+            return "allow_always"
+
+    policy = PermissionEngine(RuleStore(ctx.cwd, config))
+    params = {"path": ".treejcode/skills/a.md", "content": "demo"}
+    tool = registry.get("WriteFile")
+    middleware = PermissionMiddleware(policy)
+
+    async def write(tool, params, ctx):
+        return await tool.execute(params, ctx)
+
+    assert (await middleware(tool, params, ctx, write)).is_error
+    assert not (await middleware(tool, params, ctx, write, approval_handler=Handler())).is_error
+    assert (await middleware(tool, params, ctx, write)).is_error
+    assert not policy.store.rules

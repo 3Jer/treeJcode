@@ -57,6 +57,11 @@ def format_persisted_output(
     )
 
 
+def _keep_inline(tool_name: str, content: str) -> bool:
+    # SOPs have their own byte cap and can disable ReadFile for the whole turn.
+    return tool_name == "ReadFile" or (tool_name == "LoadSkill" and content.startswith("<skill "))
+
+
 async def spill_single_result(
     tool_name: str,
     content: str,
@@ -68,7 +73,7 @@ async def spill_single_result(
 ) -> SpillResult:
     if (
         not config.spill_enabled
-        or tool_name == "ReadFile"
+        or _keep_inline(tool_name, content)
         or (not force and len(content) <= config.single_result_max_chars)
     ):
         return SpillResult(content)
@@ -99,7 +104,7 @@ async def enforce_turn_result_budget(
         enumerate(blocks), key=lambda pair: len(pair[1].content), reverse=True
     ):
         name = names[block.tool_use_id]
-        if name == "ReadFile" or block.content.startswith("<persisted-output>"):
+        if _keep_inline(name, block.content) or block.content.startswith("<persisted-output>"):
             continue
         result = await spill_single_result(
             name,

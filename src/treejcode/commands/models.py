@@ -9,6 +9,7 @@ if TYPE_CHECKING:
     from treejcode.commands.registry import CommandRegistry
     from treejcode.core.agent_loop import AgentLoop
 
+type CommandSource = Literal["builtin", "skill"]
 type CommandType = Literal["local", "local-ui", "prompt"]
 type NoticeLevel = Literal["info", "warning", "error"]
 type CommandHandler = Callable[["CommandContext"], Awaitable[None]]
@@ -47,6 +48,9 @@ class UIController(Protocol):
     async def clear_transcript(self) -> None: ...
     async def sync_transcript(self) -> None: ...
     def send_user_message(self, prompt: str, *, display_text: str | None = None) -> None: ...
+    def invoke_skill(
+        self, skill_name: str, args: str = "", *, display_text: str | None = None
+    ) -> None: ...
     def refresh_status(self) -> None: ...
 
 
@@ -72,3 +76,4 @@ class Command:
     arg_prompt: str = ""
     hidden: bool = False
     cancellable: bool = False
+    source: CommandSource = "builtin"

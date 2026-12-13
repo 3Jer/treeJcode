@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from treejcode.config import AgentConfig, AgentMode, CompactionConfig
+from treejcode.config import AgentConfig, AgentMode, CompactionConfig, SkillConfig
 from treejcode.core._cancellation import Cancellation, RunCancelled, join_tasks
 from treejcode.core.compaction import (
     CompactionResult,
@@ -56,6 +56,7 @@ from treejcode.core.scheduler import (
     execute_tool_batches,
     partition_tool_calls,
 )
+from treejcode.core.skill_execution import ForkSkillRunner, is_tool_allowed
 from treejcode.core.state import TurnDecision, classify_turn, is_max_tokens_stop
 from treejcode.llm.base import (
     ErrorEvent,
@@ -91,10 +92,19 @@ from treejcode.session.models import (
     ToolResultBlock,
     ToolUseBlock,
 )
+from treejcode.skills import (
+    SkillDocument,
+    SkillError,
+    SkillLoadWarning,
+    SkillManager,
+    SkillMetadata,
+)
+from treejcode.skills.tool import LoadSkillTool
 from treejcode.tools import Tool, ToolContext, ToolRegistry, ToolResult
 from treejcode.tools.builtins.bash import BashTool
 
 if TYPE_CHECKING:
+    from treejcode.commands.registry import CommandRegistry
     from treejcode.mcp.manager import MCPManager
     from treejcode.mcp.models import MCPServerStatus
     from treejcode.memory.coordinator import MemoryCoordinator
@@ -122,6 +132,7 @@ class AgentStatusSnapshot:
     session_id: str
     session_persisted: bool
     session_path: Path | None
+    skills_count: int = 0
 
 
 class _ResponseError(RuntimeError):
@@ -191,6 +202,12 @@ class AgentLoop:
         active_session: ActiveSession | None = None,
         recovered_session: RecoveredSession | None = None,
         memory_coordinator: MemoryCoordinator | None = None,
+        skill_manager: SkillManager | None = None,
+        skill_config: SkillConfig | None = None,
+        enable_skills: bool = True,
+        model_override: str | None = None,
+        static_allowed_tools: frozenset[str] | None = None,
+        read_only_roots: Callable[[], Sequence[Path]] | Sequence[Path] = (),
         on_background_event: Callable[[AgentEvent], None] | None = None,
     ) -> None:
         self._session_manager = session_manager
@@ -214,12 +231,16 @@ class AgentLoop:
             config=settings,
             context_window_tokens=context_window_tokens,
             attachment_providers=attachment_providers,
+            model_override=model_override,
         )
         self._estimated_tokens = self._compactor.token_tracker.estimate_current_tokens(
             conversation.messages
         )
         self._client = client
         self._conversation = conversation
+        # A reused registry may hold callbacks bound to a different workspace.
+        if isinstance(registry.get("LoadSkill"), LoadSkillTool):
+            registry = registry.scoped(lambda name: name != "LoadSkill")
         self._registry = registry
         self._tool_context = tool_context
         self._config = config.model_copy() if config is not None else AgentConfig()
@@ -251,11 +272,211 @@ class AgentLoop:
             else SecurityConfig()
         )
         self._sandbox = sandbox if sandbox is not None else OsSandbox(self._security_config)
+        from treejcode.skills.provider import SkillReminderProvider
+        from treejcode.skills.tracker import ActivatedSkillTracker, SkillAttachmentProvider
+
+        self._skill_config = skill_config or SkillConfig()
+        self._skill_manager: SkillManager | None = None
+        self._skill_tracker = ActivatedSkillTracker()
+        self._skill_conflicts: tuple[SkillLoadWarning, ...] = ()
+        self._model_override = model_override
+        self._static_allowed_tools = static_allowed_tools
+        self._turn_allowed_tools: frozenset[str] | None = None
+        self._turn_approval: ApprovalHandler | None = None
+        self._turn_cancel_event: asyncio.Event | None = None
+        self._read_only_roots = read_only_roots
+        if enable_skills and self._skill_config.enabled:
+            manager = skill_manager or SkillManager(
+                tool_context.cwd, self._security_config, self._skill_config
+            )
+            self._skill_manager = manager
+            self._read_only_roots = manager.read_only_roots
+            self._prompt_pipeline = prompt_pipeline.with_provider(
+                SkillReminderProvider(manager, self._skill_config)
+            )
+            self._compactor.providers += (
+                SkillAttachmentProvider(manager, self._skill_tracker, self._skill_config),
+            )
+            if registry.get("LoadSkill") is None:
+                registry.register(
+                    LoadSkillTool(
+                        manager, on_inline_loaded=self._activate_inline, run_fork=self._run_fork
+                    )
+                )
         self._permissions: PermissionMiddleware | None = None
         self._approval_handler = approval_handler
         self._interactive_permissions = interactive_permissions
         self._pending_permissions: dict[str, asyncio.Future[ApprovalChoice]] = {}
         self._running = False
+
+    @property
+    def skill_manager(self) -> SkillManager | None:
+        return self._skill_manager
+
+    def list_skills(self) -> tuple[SkillMetadata, ...]:
+        return self._skill_manager.list_skills() if self._skill_manager else ()
+
+    def skill_warnings(self) -> tuple[SkillLoadWarning, ...]:
+        if not self._skill_manager:
+            return ()
+        return self._skill_manager.warnings() + self._skill_conflicts
+
+    async def load_skill_document(self, name: str) -> SkillDocument:
+        if self._skill_manager is None:
+            raise SkillError("Skills are disabled.")
+        return await self._skill_manager.load_document(name)
+
+    async def init_skills(
+        self, registry: CommandRegistry | None = None
+    ) -> tuple[SkillMetadata, ...]:
+        from treejcode.skills.commands import sync_skill_commands
+
+        if self._skill_manager:
+            await self._skill_manager.initialize()
+            if registry is not None:
+                self._skill_conflicts = sync_skill_commands(registry, self._skill_manager)
+        return self.list_skills()
+
+    async def reload_skills(
+        self, registry: CommandRegistry | None = None
+    ) -> tuple[tuple[SkillMetadata, ...], tuple[SkillLoadWarning, ...]]:
+        with self._exclusive_operation():
+            if self._skill_manager:
+                await self._skill_manager.reload()
+                self._skill_conflicts = ()
+            return await self.init_skills(registry), self.skill_warnings()
+
+    def _tool_allowed(self, name: str) -> bool:
+        if name == "LoadSkill" and self._skill_manager is None:
+            return False
+        return is_tool_allowed(name, self._static_allowed_tools) and is_tool_allowed(
+            name, self._turn_allowed_tools
+        )
+
+    def _activate_inline(self, doc: SkillDocument) -> None:
+        self._skill_tracker.record(doc.metadata.name)
+        if doc.metadata.allowed_tools is None:
+            return
+        allowed = frozenset(doc.metadata.allowed_tools)
+        if self._turn_allowed_tools is not None:
+            # Intersect actual names, since two glob patterns may overlap.
+            allowed = frozenset(
+                t.name
+                for t in self._registry.list_tools(enabled_only=False)
+                if self._tool_allowed(t.name) and is_tool_allowed(t.name, allowed)
+            )
+        self._turn_allowed_tools = allowed
+
+    def _fork_runner(
+        self, doc: SkillDocument, args: str, *, handler: ApprovalHandler | None
+    ) -> ForkSkillRunner:
+        assert self._skill_manager is not None
+        meta = doc.metadata
+        allowed = frozenset(meta.allowed_tools) if meta.allowed_tools is not None else None
+        registry = self._registry.scoped(
+            lambda name: (
+                name != "LoadSkill" and self._tool_allowed(name) and is_tool_allowed(name, allowed)
+            )
+        )
+        limit = min(self._config.max_iterations, self._skill_config.fork_max_iterations)
+        child = AgentLoop(
+            self._client,
+            ConversationManager(),
+            registry,
+            self._tool_context,
+            config=self._config.model_copy(update={"max_iterations": limit}),
+            security_config=self._security_config,
+            sandbox=self._sandbox,
+            environment=self._environment,
+            os_name=self._os_name,
+            approval_handler=self._approval_handler or handler,
+            interactive_permissions=self._interactive_permissions,
+            context_window_tokens=self.context_window_tokens,
+            compaction_config=self._compactor.config,
+            enable_skills=False,
+            model_override=meta.model,
+            static_allowed_tools=allowed,
+            read_only_roots=self._read_only_roots,
+        )
+        # Explicit forks emit approval events on the child stream. Responses arrive
+        # through the parent, while implicit forks already use the parent's handler.
+        child._pending_permissions = self._pending_permissions
+        return ForkSkillRunner(child, meta.name, self._skill_manager.format_skill_prompt(doc, args))
+
+    async def _run_fork(self, doc: SkillDocument, args: str) -> ToolResult:
+        runner = self._fork_runner(doc, args, handler=self._turn_approval)
+        try:
+            return await runner.result(self._turn_cancel_event)
+        finally:
+            self._conversation.record_usage(runner.child.conversation.total_usage)
+
+    async def run_skill(
+        self,
+        skill_name: str,
+        args: str = "",
+        *,
+        display_text: str | None = None,
+        cancel_event: asyncio.Event | None = None,
+    ) -> AsyncGenerator[AgentEvent, None]:
+        self._require_idle()
+        try:
+            async with Cancellation(cancel_event) as cancellation:
+                cancellation.check()
+                doc = await cancellation.wait(self.load_skill_document(skill_name))
+        except RunCancelled:
+            yield self._complete("cancelled", 0)
+            return
+        assert self._skill_manager is not None
+        if doc.metadata.mode == "inline":
+            prompt = self._skill_manager.format_skill_prompt(doc, args)
+            async with aclosing(
+                self.run(prompt, cancel_event=cancel_event, initial_inline_skill=doc)
+            ) as events:
+                async for event in events:
+                    yield event
+            return
+        with self._exclusive_operation():
+            try:
+                async with Cancellation(cancel_event) as cancellation:
+                    for event in await cancellation.wait(self.initialize_session()):
+                        yield event
+                    self._conversation.validate_user_turn()
+                    await cancellation.wait(self.init_mcp())
+            except RunCancelled:
+                yield self._complete("cancelled", 0)
+                return
+            runner = self._fork_runner(doc, args, handler=None)
+            async with aclosing(runner.events(cancel_event)) as events:
+                async for event in events:
+                    if not isinstance(event, LoopCompleteEvent):
+                        yield event
+                        continue
+                    if event.finish_reason != "cancelled" and (
+                        event.finish_reason != "error" or event.final_text
+                    ):
+                        user = display_text or f"/{skill_name} {args}".strip()
+                        text = event.final_text or "[Skill completed with no text output]"
+                        await self._commit_fork(user, text, event.total_usage)
+                    else:
+                        self._conversation.record_usage(event.total_usage)
+                    for notice in self._take_notices():
+                        yield notice
+                    yield self._complete(event.finish_reason, event.iterations, event.final_text)
+
+    async def _commit_fork(self, user: str, text: str, usage: TokenUsage) -> None:
+        # Finish the compact pair even if the caller closes during a WAL append.
+        async def commit() -> None:
+            if self._active_session:
+                await self._guard_io(self._active_session.append_message(Message.user_text(user)))
+            self._conversation.begin_user_turn(user)
+            await self._commit_assistant([TextBlock(text=text)], usage)
+            self._estimated_tokens = self._compactor.token_tracker.estimate_current_tokens(
+                self._conversation.messages
+            )
+
+        task = asyncio.create_task(commit())
+        await join_tasks(task)
+        task.result()
 
     @property
     def provider_name(self) -> str:
@@ -334,6 +555,7 @@ class AgentLoop:
             estimated_context_tokens=self.estimated_context_tokens,
             context_window_tokens=self.context_window_tokens,
             compaction_circuit_open=self.compaction_circuit_open,
+            skills_count=len(self.list_skills()),
             registered_tools_count=len(self._registry.list_tools(enabled_only=False)),
             enabled_tools_count=len(self._registry.list_tools()),
             mcp_servers=self._mcp_manager.statuses if self._mcp_manager else (),
@@ -378,6 +600,8 @@ class AgentLoop:
 
     async def initialize_session(self) -> tuple[AgentEvent, ...]:
         async with self._initializing:
+            if self._skill_manager and not self._skill_manager.generation:
+                await self._skill_manager.initialize()
             if self._initialized:
                 return ()
             if self._session_manager:
@@ -471,6 +695,7 @@ class AgentLoop:
                 self._recovered_session = None
                 self._conversation.clear()
                 self._compactor.reset()
+                self._skill_tracker.clear()
                 self._estimated_tokens = 0
                 if self._memory:
                     self._memory.prompt_provider.clear_stale_session_notice()
@@ -486,6 +711,7 @@ class AgentLoop:
                 self._session_id = active.session_id
                 self._recovered_session = recovered
                 self._compactor.reset()
+                self._skill_tracker.clear()
                 return await self._initialize_history(recovered)
 
     async def list_sessions(self) -> list[SessionSummary]:
@@ -647,7 +873,11 @@ class AgentLoop:
                 await self._client.aclose()
 
     async def run(
-        self, user_message: str, *, cancel_event: asyncio.Event | None = None
+        self,
+        user_message: str,
+        *,
+        cancel_event: asyncio.Event | None = None,
+        initial_inline_skill: SkillDocument | None = None,
     ) -> AsyncGenerator[AgentEvent, None]:
         if self._running:
             raise RuntimeError("AgentLoop is already running.")
@@ -665,6 +895,9 @@ class AgentLoop:
                     self._active_session.append_message(Message.user_text(user_message))
                 )
             self._conversation.begin_user_turn(user_message)
+            self._turn_cancel_event = cancel_event
+            if initial_inline_skill is not None:
+                self._activate_inline(initial_inline_skill)
             touched: list[str] = []
             accumulator = StreamTurnAccumulator()
             pending: StreamTurnAccumulator | None = accumulator
@@ -762,6 +995,7 @@ class AgentLoop:
                             handler = _EventApprovalHandler(
                                 self._pending_permissions, tool_queue, iteration, cancellation
                             )
+                        self._turn_approval = handler
                         async with aclosing(
                             execute_tool_batches(
                                 batches,
@@ -817,6 +1051,9 @@ class AgentLoop:
                 if finish_reason == "completed" and self._memory:
                     self._memory.schedule_post_turn(user_message, final_text, touched)
         finally:
+            self._turn_approval = None
+            self._turn_allowed_tools = None
+            self._turn_cancel_event = None
             self._running = False
 
     def _compaction_event(
@@ -852,6 +1089,8 @@ class AgentLoop:
         else:
             tools = self._mcp_manager.visible_tool_schemas(self._registry)
             available_tools = self._mcp_manager.visible_tool_names(self._registry)
+        tools = [schema for schema in tools if self._tool_allowed(schema["name"])]
+        available_tools = tuple(name for name in available_tools if self._tool_allowed(name))
         prompt = self._prompt_pipeline.assemble(
             environment=self._environment,
             messages=self._conversation.messages,
@@ -927,6 +1166,7 @@ class AgentLoop:
                 system_prompt=prompt.system_prompt,
                 messages=prompt.messages,
                 tools=prompt.tools,
+                model=self._model_override,
             )
             try:
                 while True:
@@ -974,7 +1214,9 @@ class AgentLoop:
             except (PermissionConfigError, ValueError, OSError) as exc:
                 return str(exc)
             self._permissions = PermissionMiddleware(
-                PermissionEngine(store, plan_file=self._config.plan_file),
+                PermissionEngine(
+                    store, plan_file=self._config.plan_file, read_only_roots=self._read_only_roots
+                ),
                 get_mode=lambda: self.mode,
                 sandbox_auto_allow=lambda: self.sandbox_status.effective_mode == "auto_allow",
                 approval_handler=self._approval_handler,
@@ -1010,6 +1252,10 @@ class AgentLoop:
         handler: ApprovalHandler | None,
         policy_error: str | None,
     ) -> ToolResult:
+        if not self._tool_allowed(call.name):
+            return ToolResult(
+                content=f"Tool '{call.name}' is not allowed by the active skill.", is_error=True
+            )
         if error := self._registry.validate_call(call.name, call.input):
             return error
         if policy_error is not None:

@@ -12,7 +12,11 @@ if TYPE_CHECKING:
 
 def format_command_list(registry: CommandRegistry) -> str:
     rows = [
-        (", ".join(f"/{key}" for key in (cmd.name, *cmd.aliases)), cmd.description)
+        (
+            ", ".join(f"/{key}" for key in (cmd.name, *cmd.aliases))
+            + (" [skill]" if cmd.source == "skill" else ""),
+            cmd.description,
+        )
         for cmd in registry.list_commands()
     ]
     width = max((len(name) for name, _ in rows), default=0)

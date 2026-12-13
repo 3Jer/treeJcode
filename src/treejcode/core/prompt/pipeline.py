@@ -1,6 +1,7 @@
 """Project conversation history into a provider-independent prompt."""
 
 from collections.abc import Sequence
+from copy import copy
 from dataclasses import dataclass
 from typing import Any
 
@@ -28,6 +29,11 @@ class PromptPipeline:
     ) -> None:
         self._builder = SystemPromptBuilder(base_prompt=base_system_prompt, sections=sections)
         self._providers = list(providers)
+
+    def with_provider(self, provider: ReminderProvider) -> "PromptPipeline":
+        pipeline = copy(self)
+        pipeline._providers = [*self._providers, provider]
+        return pipeline
 
     def add_provider(self, provider: ReminderProvider) -> None:
         self._providers.append(provider)
