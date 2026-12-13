@@ -59,6 +59,10 @@ class MCPManager:
         self.deferred = DeferredToolController(self._settings)
         self.reminder_provider = DeferredToolsReminderProvider(self.deferred)
 
+    @property
+    def statuses(self) -> tuple[MCPServerStatus, ...]:
+        return self._statuses
+
     async def initialize(self, registry: ToolRegistry) -> tuple[MCPServerStatus, ...]:
         async with self._lock:
             if self._initialized or self._close_task is not None:

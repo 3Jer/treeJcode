@@ -39,6 +39,10 @@ class PermissionMiddleware:
         self._approval_handler = approval_handler
         self._approval_lock = asyncio.Lock()
 
+    @property
+    def engine(self) -> PermissionEngine:
+        return self._engine
+
     async def __call__(
         self,
         tool: Tool,

@@ -5,10 +5,21 @@ from __future__ import annotations
 import asyncio
 from contextlib import aclosing
 from dataclasses import dataclass, field
+from os.path import commonprefix
 
 from textual.app import App, ComposeResult
 from textual.binding import Binding
+from textual.widgets import TextArea
 
+from treejcode.commands import (
+    CommandDispatcher,
+    CommandRegistry,
+    NoticeLevel,
+    ParsedCommand,
+    create_default_registry,
+    parse_command,
+)
+from treejcode.commands.builtins.core_cmds import format_compaction
 from treejcode.core import (
     AgentErrorEvent,
     AgentEvent,
@@ -26,12 +37,11 @@ from treejcode.core import (
     ToolUseStartEvent,
     UsageAgentEvent,
 )
-from treejcode.security.models import SandboxMode
 from treejcode.session.models import Message, TextBlock, ThinkingBlock, TokenUsage
 from treejcode.ui.widgets import (
-    SANDBOX_LABELS,
     ChatInput,
     ChatState,
+    CommandSuggestions,
     ConversationView,
     MessageView,
     PermissionPromptView,
@@ -52,6 +62,35 @@ class _Reply:
     tools: dict[str, ToolCallView] = field(default_factory=dict)
     error_shown: bool = False
     prompt: PermissionPromptView | None = None
+
+
+class _AppUIController:
+    """Keep notices out of conversation history and defer prompts until dispatch returns."""
+
+    def __init__(self, app: TreeJCodeApp) -> None:
+        self.app = app
+        self.pending_prompt: tuple[str, str | None] | None = None
+
+    def add_system_message(self, text: str, *, level: NoticeLevel = "info") -> None:
+        if level == "error":
+            self.pending_prompt = None
+        if not self.app._shutting_down:
+            style = {"info": "dim", "warning": "yellow", "error": "bold red"}[level]
+            self.app._show_notice(text, style=style)
+
+    async def clear_transcript(self) -> None:
+        await self.app.query_one(ConversationView).remove_children()
+
+    async def sync_transcript(self) -> None:
+        await self.clear_transcript()
+        await self.app._mount_history()
+
+    def send_user_message(self, prompt: str, *, display_text: str | None = None) -> None:
+        self.pending_prompt = (prompt, display_text)
+
+    def refresh_status(self) -> None:
+        if not self.app._shutting_down:
+            self.app._update_status(self.app.agent.conversation.total_usage, "Idle")
 
 
 class TreeJCodeApp(App[None]):
@@ -103,15 +142,22 @@ class TreeJCodeApp(App[None]):
     }
     """
 
-    def __init__(self, agent: AgentLoop) -> None:
+    def __init__(
+        self, agent: AgentLoop, *, command_registry: CommandRegistry | None = None
+    ) -> None:
         super().__init__()
         self.agent = agent
+        self.command_registry = command_registry or create_default_registry()
+        self.command_dispatcher = CommandDispatcher(self.command_registry)
+        self._command_task: asyncio.Task[None] | None = None
+        self._command_cancel: asyncio.Event | None = None
         self._reply: _Reply | None = None
         self._shutting_down = False
         self._agent_closed = False
 
     def compose(self) -> ComposeResult:
         yield ConversationView()
+        yield CommandSuggestions()
         yield ChatInput()
         yield StatusBar(
             self.agent.provider_name,
@@ -132,30 +178,101 @@ class TreeJCodeApp(App[None]):
                 )
         self.agent.set_background_event_listener(self._background_notice)
         events = await self.agent.initialize_session()
-        transcript = self.query_one(ConversationView)
-        await transcript.mount_all(
-            MessageView(m.role, m.content) for m in self.agent.conversation.messages
-        )
+        await self._mount_history()
         for event in events:
             self._render_event(event, _Reply(self.agent.conversation.total_usage))
         self._update_status(self.agent.conversation.total_usage, "Idle")
         self.query_one(ChatInput).focus()
         self.query_one(ConversationView).follow_latest()
 
+    async def _mount_history(self) -> None:
+        transcript = self.query_one(ConversationView)
+        await transcript.mount_all(
+            MessageView(m.role, m.content) for m in self.agent.conversation.messages
+        )
+        transcript.follow_latest()
+
+    def on_chat_input_complete_requested(self, event: ChatInput.CompleteRequested) -> None:
+        area = self.query_one(ChatInput)
+        popup = self.query_one(CommandSuggestions)
+        if area.slash_prefix() != event.prefix:
+            return
+        candidates = self.command_registry.complete(event.prefix)
+        if len(candidates) == 1:
+            area.set_input_text(candidates[0].insert_text + " ")
+        elif candidates:
+            prefix = commonprefix([c.insert_text for c in candidates])
+            if len(prefix) > len(event.prefix) + 1:
+                area.set_input_text(prefix)
+            popup.show_candidates(candidates)
+            return
+        popup.clear_candidates()
+
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        if isinstance(event.text_area, ChatInput) and event.text_area.slash_prefix() is None:
+            self.query_one(CommandSuggestions).clear_candidates()
+
     async def on_chat_input_submitted(self, event: ChatInput.Submitted) -> None:
-        if self._reply is not None or self._shutting_down:
+        if self._reply is not None or self._command_task is not None or self._shutting_down:
             return
-        words = event.text.split(maxsplit=1)
-        if words and words[0] == "/sandbox":
-            await self._sandbox_command(words[1].strip() if len(words) > 1 else "status")
+        self.query_one(CommandSuggestions).clear_candidates()
+        parsed = parse_command(event.text)
+        if parsed is None:
+            self._start_agent_turn(event.text)
             return
+        controller = _AppUIController(self)
+        target = self.command_dispatcher.resolve(parsed)
+        if target and target.cancellable:
+            self.query_one(ChatInput).read_only = True
+            state = "Compacting..." if target.name == "compact" else f"Running /{target.name}..."
+            self._update_status(self.agent.conversation.total_usage, state)
+            self._command_cancel = asyncio.Event()
+            self._command_task = asyncio.create_task(
+                self._run_cancellable_command(parsed, controller, target.name)
+            )
+            return
+        area = self.query_one(ChatInput)
+        area.read_only = True
+        try:
+            await self.command_dispatcher.dispatch(parsed, agent=self.agent, ui=controller)
+        finally:
+            area.read_only = False
+        self._handoff(controller)
+
+    async def _run_cancellable_command(
+        self, parsed: ParsedCommand, controller: _AppUIController, name: str
+    ) -> None:
+        try:
+            await self.command_dispatcher.dispatch(
+                parsed, agent=self.agent, ui=controller, cancel_event=self._command_cancel
+            )
+            if self._command_cancel is not None and self._command_cancel.is_set():
+                return
+        except asyncio.CancelledError:
+            notice = "[Compaction cancelled]" if name == "compact" else f"[/{name} cancelled]"
+            controller.add_system_message(notice)
+            return
+        finally:
+            self._command_task = None
+            self._command_cancel = None
+            if not self._shutting_down:
+                self.query_one(ChatInput).read_only = False
+                controller.refresh_status()
+        self._handoff(controller)
+
+    def _handoff(self, controller: _AppUIController) -> None:
+        if controller.pending_prompt and not self._shutting_down:
+            prompt, display = controller.pending_prompt
+            self._start_agent_turn(prompt, display_text=display)
+
+    def _start_agent_turn(self, text: str, *, display_text: str | None = None) -> None:
         self.query_one(ChatInput).read_only = True
-        user = Message.user_text(event.text)
+        user = Message.user_text(display_text or text)
         self._mount_in_transcript(MessageView(user.role, user.content))
         reply = _Reply(usage=self.agent.conversation.total_usage)
         self._reply = reply
         self._update_status(reply.usage, reply.state)
-        reply.task = asyncio.create_task(self._consume_reply(event.text, reply))
+        reply.task = asyncio.create_task(self._consume_reply(text, reply))
 
     async def _consume_reply(self, text: str, reply: _Reply) -> None:
         try:
@@ -228,13 +345,7 @@ class TreeJCodeApp(App[None]):
             case CompactionCompleteEvent():
                 reply.state = "Thinking..."
                 reply.usage = self.agent.conversation.total_usage
-                self._show_notice(
-                    f"[Context compacted ({event.trigger}/{event.strategy}): "
-                    f"{event.tokens_before:,} → {event.tokens_after:,} est. tokens | "
-                    f"{event.messages_before} → {event.messages_after} msgs | "
-                    f"{len(event.reinjected_files)} files re-injected]",
-                    style="dim",
-                )
+                self._show_notice(format_compaction(event), style="dim")
             case CompactionFailedEvent():
                 reply.state = "Thinking..."
                 paused = " Compact paused." if event.circuit_open else ""
@@ -271,30 +382,6 @@ class TreeJCodeApp(App[None]):
             reply.prompt.remove()
             reply.prompt = None
             self.query_one(ChatInput).focus()
-
-    async def _sandbox_command(self, argument: str) -> None:
-        modes: dict[str, SandboxMode] = {"auto": "auto_allow", "on": "enabled", "off": "off"}
-        if argument == "status":
-            status = self.agent.sandbox_status
-            bwrap = "available" if status.bwrap_available else "unavailable"
-            seccomp = "active" if status.seccomp_active else "inactive"
-            network = "allowed" if status.network_allowed else "blocked"
-            self._show_notice(
-                f"Sandbox configured: {status.configured_mode}, "
-                f"effective: {status.effective_mode}, bwrap: {bwrap}, "
-                f"seccomp: {seccomp}, network: {network}.",
-                style="dim",
-            )
-        elif argument in modes:
-            try:
-                status = await self.agent.set_sandbox_mode(modes[argument])
-            except RuntimeError as exc:
-                self._show_notice(str(exc))
-            else:
-                self._show_notice(f"Sandbox: {SANDBOX_LABELS[status.effective_mode]}.", style="dim")
-        else:
-            self._show_notice("/sandbox [auto|on|off|status]", style="dim")
-        self._update_status(self.agent.conversation.total_usage, "Idle")
 
     def _show_delta(
         self, event: TextDeltaAgentEvent | ThinkingDeltaAgentEvent, reply: _Reply
@@ -356,9 +443,18 @@ class TreeJCodeApp(App[None]):
         if self._reply is not None:
             self._reply.cancel_event.set()
             self._dismiss_permission(self._reply)
+        elif self._command_cancel is not None:
+            self._command_cancel.set()
+        else:
+            self.query_one(CommandSuggestions).clear_candidates()
 
     def action_toggle_mode(self) -> None:
-        if self._reply is None and not self.agent.is_running and not self._shutting_down:
+        if (
+            self._reply is None
+            and self._command_task is None
+            and not self.agent.is_running
+            and not self._shutting_down
+        ):
             self.agent.toggle_mode()
             self._update_status(self.agent.conversation.total_usage, "Idle")
 
@@ -375,6 +471,12 @@ class TreeJCodeApp(App[None]):
         if reply is not None and reply.task is not None:
             reply.cancel_event.set()
             await asyncio.gather(reply.task, return_exceptions=True)
+        if self._command_task is not None:
+            task = self._command_task
+            if self._command_cancel is not None:
+                self._command_cancel.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         if not self._agent_closed:
             self._agent_closed = True
             await self.agent.aclose()

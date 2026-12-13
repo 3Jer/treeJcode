@@ -26,6 +26,7 @@ _PACKAGE = Path(__file__).resolve().parents[2] / "src" / "treejcode"
             },
         ),
         ("core", {"treejcode.ui", "textual", "ui"}),
+        ("commands", {"treejcode.ui", "textual", "treejcode.llm", "ui", "llm"}),
         ("memory", {"treejcode.ui", "textual", "ui"}),
         (
             "session",
