@@ -1,6 +1,6 @@
 """Atomic history compaction with bounded provider retries."""
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -168,6 +168,8 @@ class ContextCompactor:
         cancellation: Cancellation,
         *,
         instructions: str | None = None,
+        on_compacted: Callable[[CompactionTrigger, CompactionStrategy, Group], Awaitable[None]]
+        | None = None,
     ) -> CompactionResult:
         cancellation.check()
         messages = self.conversation.messages
@@ -262,6 +264,8 @@ class ContextCompactor:
                 history = _assemble(body, (), (), pending)
 
         cancellation.check()
+        if on_compacted is not None:
+            await on_compacted(trigger, strategy, history)
         self.conversation.replace_messages(history)
         if self._original_request is None:
             self._original_request = messages[0].text_content()[:1500]

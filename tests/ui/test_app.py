@@ -658,3 +658,61 @@ async def test_retry_replaces_partial_view(tmp_path):
         text = _transcript(pilot)
         assert "discard" not in text
         assert text.index("Context compacted") < text.index("answer")
+
+
+async def test_session_ui(tmp_path):
+    from treejcode.config import MemoryConfig, SessionConfig
+    from treejcode.memory import MemoryCoordinator, MemoryStore
+    from treejcode.session import SessionManager
+    from treejcode.ui.app import TreeJCodeApp
+    from treejcode.ui.widgets import ChatInput, MessageView
+
+    security = SecurityConfig(global_config_dir=tmp_path / "global", sandbox_mode="off")
+    now = 100
+    manager = SessionManager(tmp_path, security, SessionConfig(), clock=lambda: now)
+    active = await manager.create_session()
+    await active.append_message(Message.user_text("old question"))
+    await active.append_message(
+        Message.assistant_text("old answer"), usage=TokenUsage(input_tokens=20)
+    )
+    with active.path.open("a") as file:
+        file.write("bad line\n")
+    now += 90000000
+    active, recovered = await manager.resume_session()
+    client = FakeLLMClient(
+        [
+            [TextDeltaEvent(delta="new answer"), MessageDoneEvent()],
+            [
+                TextDeltaEvent(
+                    delta='{"actions":[{"op":"upsert","filename":"one.md","name":"one",'
+                    '"description":"new","type":"project","body":"entry"}]}'
+                ),
+                MessageDoneEvent(),
+            ],
+        ]
+    )
+    memory = MemoryCoordinator(client, MemoryStore(tmp_path, security, MemoryConfig()), manager)
+    app = TreeJCodeApp(
+        _agent(
+            client,
+            tmp_path,
+            active_session=active,
+            recovered_session=recovered,
+            memory_coordinator=memory,
+            context_window_tokens=20000,
+        )
+    )
+    async with app.run_test() as pilot:
+        text = _transcript(pilot)
+        assert "old question" in text and "old answer" in text
+        assert "hours ago" in text and "corrupted" in text
+        assert "20 in" in _status(pilot) and "Ctx: 0%" not in _status(pilot)
+        await _send(pilot, "new question")
+        async with asyncio.timeout(3):
+            while "Memory saved" not in _transcript(pilot):
+                await pilot.pause()
+        view = next(v for v in app.query(MessageView) if "Memory saved" in str(v.content))
+        assert "one.md" in str(view.content) and view.content.spans[-1].style == "dim"
+        assert app.focused is app.query_one(ChatInput)
+        assert len(app.agent.conversation.messages) == 4
+        assert "Memory saved" not in active.path.read_text()

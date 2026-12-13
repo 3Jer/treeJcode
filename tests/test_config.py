@@ -225,3 +225,48 @@ def test_shared_context_and_compaction_config(monkeypatch):
         ).mcp.context_window_tokens
         == 4000
     )
+
+
+def test_memory_config(monkeypatch):
+    from treejcode.config import AppConfig
+
+    cfg = AppConfig.from_env()
+    assert cfg.session.retention_days == 30 and cfg.memory.max_include_depth == 5
+    for key, value in {
+        "SESSION_ENABLED": "false",
+        "SESSION_RETENTION_DAYS": "0",
+        "SESSION_STALE_HOURS": "3.5",
+        "INSTRUCTIONS_ENABLED": "false",
+        "MAX_INCLUDE_DEPTH": "2",
+        "MAX_INSTRUCTIONS_CHARS": "1024",
+        "AUTO_MEMORY_ENABLED": "false",
+        "MEMORY_INDEX_MAX_LINES": "20",
+        "MEMORY_INDEX_MAX_BYTES": "1250",
+        "MEMORY_CONSOLIDATION_ENABLED": "false",
+        "MEMORY_CONSOLIDATION_INTERVAL_HOURS": "2",
+        "MEMORY_CONSOLIDATION_SCAN_THROTTLE_MINUTES": "0",
+        "MEMORY_CONSOLIDATION_MIN_SESSIONS": "7",
+        "MEMORY_CONSOLIDATION_LOCK_TIMEOUT_HOURS": "3",
+        "MEMORY_CONSOLIDATION_MAX_ITERATIONS": "8",
+    }.items():
+        monkeypatch.setenv("TREEJCODE_" + key, value)
+    cfg = AppConfig.from_env()
+    assert cfg.session.model_dump() == dict(enabled=False, retention_days=0, stale_hours=3.5)
+    assert cfg.memory.model_dump() == dict(
+        instructions_enabled=False,
+        max_include_depth=2,
+        max_instructions_chars=1024,
+        auto_memory_enabled=False,
+        index_max_lines=20,
+        index_max_bytes=1250,
+        index_entry_max_chars=150,
+        consolidation_enabled=False,
+        consolidation_interval_hours=2,
+        consolidation_scan_throttle_minutes=0,
+        consolidation_min_sessions=7,
+        consolidation_lock_timeout_hours=3,
+        consolidation_max_iterations=8,
+    )
+    monkeypatch.setenv("TREEJCODE_SESSION_STALE_HOURS", "nan")
+    with pytest.raises(ValidationError):
+        AppConfig.from_env()

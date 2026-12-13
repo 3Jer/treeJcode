@@ -40,10 +40,14 @@ def create_glob() -> BaseTool:
 
 async def _execute(params: dict[str, Any], ctx: ToolContext) -> ToolResult:
     base = resolve_path(params.get("path", "."), ctx)
-    return await asyncio.to_thread(_glob, base, params["pattern"], ctx.search_root)
+    return await asyncio.to_thread(
+        _glob, base, params["pattern"], ctx.search_root, ctx.single_link_only
+    )
 
 
-def _glob(base: Path, pattern: str, root: Path | None) -> ToolResult:
+def _glob(
+    base: Path, pattern: str, root: Path | None, single_link_only: bool = False
+) -> ToolResult:
     target = search_target(base, root)
     if target is None or not target.is_dir():
         return ToolResult(
@@ -80,7 +84,7 @@ def _glob(base: Path, pattern: str, root: Path | None) -> ToolResult:
             info = resolved.stat()
         except FileNotFoundError:
             continue
-        if stat.S_ISREG(info.st_mode):
+        if stat.S_ISREG(info.st_mode) and (not single_link_only or info.st_nlink == 1):
             matches[relative.as_posix()] = info.st_mtime_ns
 
     ordered = sorted(matches, key=lambda path: (-matches[path], path))

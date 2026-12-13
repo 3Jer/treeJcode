@@ -1090,3 +1090,195 @@ async def test_reinjection_uses_approved_target(tmp_path):
     result = await agent.compact()
     assert result.reinjected_files == (str(allowed),)
     assert "other content" not in agent.conversation.messages[0].text_content()
+
+
+async def test_wal(tmp_path, monkeypatch):
+    import json
+
+    from treejcode.config import SessionConfig
+    from treejcode.session import SessionManager
+
+    manager = SessionManager(tmp_path, SecurityConfig(), SessionConfig())
+    active = await manager.create_session()
+    agent, _ = _make_agent(
+        tmp_path,
+        [
+            _tool_turn(_call("t")),
+            _FOLLOWUP,
+            [ErrorEvent(message="oops")],
+            [TextDeltaEvent(delta="partial"), ErrorEvent(message="oops")],
+            _FOLLOWUP,
+        ],
+        active_session=active,
+    )
+    before = []
+    original = active.writer.append
+
+    async def observe(record):
+        await original(record)
+        before.append((record.type, len(agent.conversation.messages)))
+
+    monkeypatch.setattr(active.writer, "append", observe)
+    assert (await _run(agent))[-1].finish_reason == "completed"
+    assert (await _run(agent))[-1].finish_reason == "error"
+    await _run(agent)
+    assert before == [("message", i) for i in range(5)] + [
+        ("rollback", 5),
+        ("message", 4),
+        ("message", 5),
+    ]
+    assert (await manager.resume_session())[1].messages == agent.conversation.messages
+    assert (
+        json.loads(active.path.read_text().splitlines()[-1])["message"]["content"][0]["text"]
+        == "partial"
+    )
+
+    async def fail(record):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(active.writer, "append", fail)
+    events = await _run(agent)
+    assert events[-1].finish_reason == "completed"
+    assert len([e for e in events if e.type == "session_notice" and e.level == "warning"]) == 2
+    assert len(agent.conversation.messages) == 8
+
+
+async def test_resume(tmp_path, monkeypatch):
+    from treejcode.config import MemoryConfig, SessionConfig
+    from treejcode.memory import MemoryCoordinator, MemoryStore
+    from treejcode.session import SessionManager
+
+    security = SecurityConfig(global_config_dir=tmp_path / "global", sandbox_mode="off")
+    now = 1
+    manager = SessionManager(tmp_path, security, SessionConfig(), clock=lambda: now)
+    active = await manager.create_session()
+    for _ in range(12):
+        await active.append_message(Message.user_text("x" * 1400))
+        await active.append_message(Message.assistant_text("answer"))
+    now += 32 * 86_400_000
+    active, recovered = await manager.resume_session()
+    path = tmp_path / "TREEJCODE.md"
+    path.write_text("initial snapshot")
+
+    async def summary():
+        path.write_text("refreshed snapshot")
+        yield TextDeltaEvent(delta="<summary>handoff</summary>")
+        yield _DONE
+
+    client = FakeLLMClient([summary(), _FOLLOWUP])
+    from treejcode.core import AgentLoop
+
+    coordinator = MemoryCoordinator(
+        client, MemoryStore(tmp_path, security, MemoryConfig(auto_memory_enabled=False)), manager
+    )
+    agent = AgentLoop(
+        client,
+        ConversationManager(),
+        ToolRegistry(),
+        ToolContext(tmp_path),
+        security_config=security,
+        active_session=active,
+        session_manager=manager,
+        recovered_session=recovered,
+        memory_coordinator=coordinator,
+        context_window_tokens=6000,
+    )
+    before = []
+    original = active.append_compaction
+
+    async def observe(*args, **kwargs):
+        before.append(len(agent.conversation.messages))
+        await original(*args, **kwargs)
+
+    monkeypatch.setattr(active, "append_compaction", observe)
+    startup = await agent.initialize_session()
+    assert before == [24] and len(agent.conversation.messages) < 24
+    assert any(e.type == "compaction_complete" for e in startup)
+    assert any(e.type == "session_notice" and "hours" in e.message for e in startup)
+    assert not await agent.initialize_session()
+    assert (await manager.resume_session())[1].messages == agent.conversation.messages
+    await _run(agent)
+    prefix = client.requests[-1].messages[0].text_content()
+    assert "refreshed snapshot" in prefix and "ReadFile" in prefix and "hours ago" in prefix
+    assert "refreshed snapshot" not in active.path.read_text()
+    await agent.aclose()
+
+
+async def test_background(tmp_path):
+    from treejcode.config import MemoryConfig
+    from treejcode.core import AgentLoop
+    from treejcode.memory import MemoryCoordinator, MemoryStore
+
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def pending():
+        try:
+            started.set()
+            await asyncio.Event().wait()
+            yield _DONE
+        finally:
+            assert not client.closed
+            stopped.set()
+
+    client = FakeLLMClient(
+        [
+            [ErrorEvent(message="failed")],
+            [MessageDoneEvent(stop_reason="length")],
+            _FOLLOWUP,
+            pending(),
+        ]
+    )
+    security = SecurityConfig(global_config_dir=tmp_path / "global", sandbox_mode="off")
+    memory = MemoryCoordinator(client, MemoryStore(tmp_path, security, MemoryConfig()), None)
+    agent = AgentLoop(
+        client,
+        ConversationManager(),
+        ToolRegistry(),
+        ToolContext(tmp_path),
+        security_config=security,
+        memory_coordinator=memory,
+    )
+    cancel = asyncio.Event()
+    cancel.set()
+    assert (await _run(agent, cancel_event=cancel))[-1].finish_reason == "cancelled"
+    assert (await _run(agent))[-1].finish_reason == "error"
+    assert (await _run(agent))[-1].finish_reason == "max_tokens"
+    assert (await _run(agent))[-1].finish_reason == "completed"
+    await asyncio.wait_for(started.wait(), 2)
+    await agent.aclose()
+    assert stopped.is_set() and client.closed and len(client.requests) == 4
+
+
+async def test_early_close_after_completion_still_extracts(tmp_path):
+    from treejcode.config import MemoryConfig
+    from treejcode.core import AgentLoop
+    from treejcode.memory import MemoryCoordinator, MemoryStore
+
+    started = asyncio.Event()
+
+    async def extract():
+        started.set()
+        yield TextDeltaEvent(delta='{"actions":[]}')
+        yield _DONE
+
+    client = FakeLLMClient([_FOLLOWUP, extract()])
+    security = SecurityConfig(global_config_dir=tmp_path / "global", sandbox_mode="off")
+    agent = AgentLoop(
+        client,
+        ConversationManager(),
+        ToolRegistry(),
+        ToolContext(tmp_path),
+        security_config=security,
+        memory_coordinator=MemoryCoordinator(
+            client, MemoryStore(tmp_path, security, MemoryConfig())
+        ),
+    )
+    try:
+        async with aclosing(agent.run("request")) as stream:
+            async for event in stream:
+                if event.type == "loop_complete":
+                    break
+        await asyncio.wait_for(started.wait(), 1)
+    finally:
+        await agent.aclose()

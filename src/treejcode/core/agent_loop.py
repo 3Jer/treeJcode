@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import aclosing
 from dataclasses import asdict, replace
 from functools import partial
@@ -29,9 +29,12 @@ from treejcode.core.events import (
     CompactionCompleteEvent,
     CompactionFailedEvent,
     CompactionStartEvent,
+    CompactionStrategy,
+    CompactionTrigger,
     FinishReason,
     LoopCompleteEvent,
     PermissionRequestEvent,
+    SessionNoticeEvent,
     TextDeltaAgentEvent,
     ThinkingDeltaAgentEvent,
     TurnCompleteEvent,
@@ -75,11 +78,14 @@ from treejcode.security.models import (
 )
 from treejcode.security.os_sandbox import OsSandbox
 from treejcode.security.rules import PermissionConfigError, RuleStore
+from treejcode.session import ActiveSession, RecoveredSession, SessionManager
 from treejcode.session.manager import ConversationManager, StreamTurnAccumulator
 from treejcode.session.models import (
+    ContentBlock,
     Message,
     TextBlock,
     ThinkingBlock,
+    TokenUsage,
     ToolResultBlock,
     ToolUseBlock,
 )
@@ -89,6 +95,7 @@ from treejcode.tools.builtins.bash import BashTool
 if TYPE_CHECKING:
     from treejcode.mcp.manager import MCPManager
     from treejcode.mcp.models import MCPServerStatus
+    from treejcode.memory.coordinator import MemoryCoordinator
 
 type _StreamItem = StreamEvent | Exception | asyncio.CancelledError | None
 
@@ -156,8 +163,23 @@ class AgentLoop:
         context_window_tokens: int = 200_000,
         attachment_providers: Sequence[PostCompactAttachmentProvider] | None = None,
         session_id: str | None = None,
+        session_manager: SessionManager | None = None,
+        active_session: ActiveSession | None = None,
+        recovered_session: RecoveredSession | None = None,
+        memory_coordinator: MemoryCoordinator | None = None,
+        on_background_event: Callable[[AgentEvent], None] | None = None,
     ) -> None:
-        self._session_id = session_id or uuid4().hex[:12]
+        self._session_manager = session_manager
+        self._active_session = active_session
+        self._recovered_session = recovered_session
+        self._memory = memory_coordinator
+        self._initialized = False
+        self._initializing = asyncio.Lock()
+        self._notices: list[SessionNoticeEvent] = []
+        self.set_background_event_listener(on_background_event)
+        self._session_id = session_id or (
+            active_session.session_id if active_session else uuid4().hex[:12]
+        )
         settings = (compaction_config or CompactionConfig()).model_copy()
         if settings.spill_dir is not None:
             settings.spill_dir = tool_context.cwd / settings.spill_dir
@@ -181,7 +203,12 @@ class AgentLoop:
         self._environment = environment
         self._mcp_manager = mcp_manager
         if prompt_pipeline is None:
-            providers = [PlanModeReminderProvider(), *(reminder_providers or ())]
+            providers: list[ReminderProvider] = [
+                PlanModeReminderProvider(),
+                *(reminder_providers or ()),
+            ]
+            if self._memory:
+                providers.insert(0, self._memory.prompt_provider)
             if mcp_manager is not None:
                 providers.append(mcp_manager.reminder_provider)
             prompt_pipeline = PromptPipeline(
@@ -241,6 +268,114 @@ class AgentLoop:
     def compaction_circuit_open(self) -> bool:
         return self._compactor.circuit_open
 
+    def set_background_event_listener(self, listener: Callable[[AgentEvent], None] | None) -> None:
+        self._listener = listener
+        if self._memory:
+            self._memory.set_background_event_listener(listener)
+
+    async def initialize_session(self) -> tuple[AgentEvent, ...]:
+        async with self._initializing:
+            if self._initialized:
+                return ()
+            events: list[AgentEvent] = []
+            if self._session_manager:
+                await self._guard_io(
+                    self._session_manager.cleanup_expired(keep_session_id=self._session_id)
+                )
+            recovered = self._recovered_session
+            if self._memory:
+                await self._guard_io(self._memory.initialize(recovered_session=recovered))
+            if recovered:
+                self._conversation.restore_messages(
+                    recovered.messages, total_usage=recovered.total_usage
+                )
+                if recovered.corrupted_lines:
+                    events.append(
+                        SessionNoticeEvent(
+                            level="warning",
+                            message=f"Skipped {recovered.corrupted_lines} corrupted session lines.",
+                        )
+                    )
+                if recovered.repaired_tool_calls:
+                    events.append(
+                        SessionNoticeEvent(
+                            level="warning",
+                            message=f"Repaired {recovered.repaired_tool_calls} tool calls.",
+                        )
+                    )
+                if recovered.is_stale:
+                    events.append(
+                        SessionNoticeEvent(
+                            message=f"Session last active {recovered.elapsed_hours:.1f} hours ago."
+                        )
+                    )
+                if recovered.messages:
+                    async with Cancellation(None) as cancellation:
+                        prompt = await self._assemble_prompt(0, cancellation)
+                        if trigger := self._compactor.trigger_for(prompt):
+                            result = await self._compact(prompt, trigger, cancellation)
+                            events.append(self._compaction_event(result, 0))
+            self._initialized = True
+            events.extend(self._take_notices())
+            return tuple(events)
+
+    async def _guard_io(self, operation: Awaitable[object]) -> None:
+        try:
+            await operation
+        except OSError as exc:
+            self._notices.append(
+                SessionNoticeEvent(level="warning", message=f"Session or memory I/O failed: {exc}")
+            )
+
+    def _take_notices(self) -> list[SessionNoticeEvent]:
+        notices, self._notices = self._notices, []
+        return notices
+
+    async def _on_compacted(
+        self,
+        trigger: CompactionTrigger,
+        strategy: CompactionStrategy,
+        messages: tuple[Message, ...],
+    ) -> None:
+        if self._active_session:
+            await self._guard_io(
+                self._active_session.append_compaction(trigger, strategy, messages)
+            )
+
+    async def _compact(
+        self,
+        prompt: AssembledPrompt,
+        trigger: CompactionTrigger,
+        cancellation: Cancellation,
+        *,
+        instructions: str | None = None,
+    ) -> CompactionResult:
+        result = await self._compactor.compact(
+            prompt,
+            trigger,
+            cancellation,
+            instructions=instructions,
+            on_compacted=self._on_compacted,
+        )
+        self._estimated_tokens = result.tokens_after
+        if result.status == "completed" and self._memory:
+            await self._guard_io(self._memory.refresh_prompt_snapshot())
+            await self._assemble_prompt(0, cancellation)
+        return result
+
+    async def _commit_assistant(
+        self, blocks: list[ContentBlock], usage: TokenUsage | None = None
+    ) -> Message:
+        if self._active_session:
+            message = Message(role="assistant", content=blocks)
+            await self._guard_io(self._active_session.append_message(message, usage=usage))
+        return self._conversation.commit_assistant_turn(blocks, usage)
+
+    async def _commit_results(self, results: Sequence[ToolResultBlock]) -> None:
+        if self._active_session:
+            await self._guard_io(self._active_session.append_message(Message.tool_results(results)))
+        self._conversation.add_tool_results(results)
+
     async def compact(
         self, *, instructions: str | None = None, cancel_event: asyncio.Event | None = None
     ) -> CompactionResult:
@@ -251,10 +386,12 @@ class AgentLoop:
             async with Cancellation(cancel_event) as cancellation:
                 cancellation.check()
                 prompt = await self._assemble_prompt(0, cancellation)
-                result = await self._compactor.compact(
+                result = await self._compact(
                     prompt, "manual", cancellation, instructions=instructions
                 )
-                self._estimated_tokens = result.tokens_after
+                if self._listener:
+                    for notice in self._take_notices():
+                        self._listener(notice)
                 return result
         finally:
             self._running = False
@@ -302,10 +439,14 @@ class AgentLoop:
         for pending in self._pending_permissions.values():
             pending.cancel()
         try:
-            if self._mcp_manager is not None:
-                await self._mcp_manager.aclose()
+            if self._memory:
+                await self._memory.aclose()
         finally:
-            await self._client.aclose()
+            try:
+                if self._mcp_manager is not None:
+                    await self._mcp_manager.aclose()
+            finally:
+                await self._client.aclose()
 
     async def run(
         self, user_message: str, *, cancel_event: asyncio.Event | None = None
@@ -318,7 +459,15 @@ class AgentLoop:
 
         self._running = True
         try:
+            for event in await self.initialize_session():
+                yield event
+            self._conversation.validate_user_turn()
+            if self._active_session:
+                await self._guard_io(
+                    self._active_session.append_message(Message.user_text(user_message))
+                )
             self._conversation.begin_user_turn(user_message)
+            touched: list[str] = []
             accumulator = StreamTurnAccumulator()
             pending: StreamTurnAccumulator | None = accumulator
             tool_uses: list[ToolUseBlock] = []
@@ -342,10 +491,7 @@ class AgentLoop:
                                     context_window=self.context_window_tokens,
                                     iteration=iteration,
                                 )
-                                result = await self._compactor.compact(
-                                    prompt, trigger, cancellation
-                                )
-                                self._estimated_tokens = result.tokens_after
+                                result = await self._compact(prompt, trigger, cancellation)
                                 if result.status == "completed":
                                     prompt = await self._assemble_prompt(iteration, cancellation)
                                 yield self._compaction_event(result, iteration)
@@ -372,7 +518,7 @@ class AgentLoop:
                         has_calls = classify_turn(blocks, stop_reason) == TurnDecision.CONTINUE
                         iteration_limit = has_calls and iteration == self._config.max_iterations
                         if iteration_limit:
-                            assistant = self._recover_stream(
+                            assistant = await self._recover_stream(
                                 accumulator, "[Max iterations reached]", force=True
                             )
                             assert assistant is not None
@@ -382,9 +528,7 @@ class AgentLoop:
                             ]
                             if len(call_ids) != len(set(call_ids)):
                                 raise ValueError("The response contains duplicate tool call IDs.")
-                            assistant = self._conversation.commit_assistant_turn(
-                                blocks, accumulator.usage
-                            )
+                            assistant = await self._commit_assistant(blocks, accumulator.usage)
 
                         self._compactor.token_tracker.record_api_usage(
                             accumulator.usage, len(prompt.messages)
@@ -443,16 +587,19 @@ class AgentLoop:
                                 session_id=self._session_id,
                             )
                         )
-                        self._conversation.add_tool_results(ordered)
+                        await self._commit_results(ordered)
+                        touched.extend(
+                            f"{call.name} {call.input.get('path', '')}"[:256] for call in tool_uses
+                        )
                         tool_uses = []
                         results.clear()
                         accumulator = StreamTurnAccumulator()
                         pending = accumulator
             except RunCancelled:
-                self._recover(pending, tool_uses, results, "[Cancelled]")
+                await self._recover(pending, tool_uses, results, "[Cancelled]")
                 finish_reason = "cancelled"
             except Exception as exc:
-                self._recover(pending, tool_uses, results, "[Error]")
+                await self._recover(pending, tool_uses, results, "[Error]")
                 status_code = exc.status_code if isinstance(exc, _ResponseError) else None
                 yield AgentErrorEvent(
                     message=str(exc) or type(exc).__name__,
@@ -461,10 +608,16 @@ class AgentLoop:
                 )
                 finish_reason = "error"
             except BaseException:
-                self._recover(pending, tool_uses, results, "[Cancelled]")
+                await self._recover(pending, tool_uses, results, "[Cancelled]")
                 raise
 
-            yield self._complete(finish_reason, iteration, final_text)
+            for notice in self._take_notices():
+                yield notice
+            try:
+                yield self._complete(finish_reason, iteration, final_text)
+            finally:
+                if finish_reason == "completed" and self._memory:
+                    self._memory.schedule_post_turn(user_message, final_text, touched)
         finally:
             self._running = False
 
@@ -693,27 +846,30 @@ class AgentLoop:
             context = replace(context, command_wrapper=self._sandbox)
         return await self._registry.execute(tool.name, params, context)
 
-    def _recover_stream(
+    async def _recover_stream(
         self, accumulator: StreamTurnAccumulator, fallback: str, *, force: bool = False
     ) -> Message | None:
         safe_blocks = [block for block in accumulator.blocks if not isinstance(block, ToolUseBlock)]
         for block in safe_blocks:
             if isinstance(block, ThinkingBlock) and not block.signature:
                 block.is_partial = True
+        has_content = any(
+            (isinstance(block, TextBlock) and block.text)
+            or (isinstance(block, ThinkingBlock) and block.thinking)
+            for block in safe_blocks
+        )
+        if has_content:
+            return await self._commit_assistant(safe_blocks, accumulator.usage)
         if force or any(
             isinstance(block, ToolResultBlock) for block in self._conversation.messages[-1].content
         ):
-            if not any(
-                (isinstance(block, TextBlock) and block.text)
-                or (isinstance(block, ThinkingBlock) and block.thinking)
-                for block in safe_blocks
-            ):
-                safe_blocks = [TextBlock(text=fallback)]
-            return self._conversation.commit_assistant_turn(safe_blocks, accumulator.usage)
-        self._conversation.abort_pending_turn(safe_blocks, accumulator.usage)
+            return await self._commit_assistant([TextBlock(text=fallback)], accumulator.usage)
+        if self._active_session:
+            await self._guard_io(self._active_session.append_rollback())
+        self._conversation.abort_pending_turn()
         return None
 
-    def _recover(
+    async def _recover(
         self,
         pending: StreamTurnAccumulator | None,
         tool_uses: Sequence[ToolUseBlock],
@@ -721,21 +877,21 @@ class AgentLoop:
         fallback: str,
     ) -> None:
         if pending is not None:
-            self._recover_stream(pending, fallback)
+            await self._recover_stream(pending, fallback)
         if tool_uses:
             message = (
                 "Tool execution cancelled by user."
                 if fallback == "[Cancelled]"
                 else "Tool execution interrupted by an error."
             )
-            self._conversation.add_tool_results(
+            await self._commit_results(
                 [
                     results.get(call.id)
                     or ToolResultBlock(tool_use_id=call.id, content=message, is_error=True)
                     for call in tool_uses
                 ]
             )
-            self._conversation.commit_assistant_turn([TextBlock(text=fallback)])
+            await self._commit_assistant([TextBlock(text=fallback)])
 
     def _complete(
         self, reason: FinishReason, iteration: int, final_text: str = ""

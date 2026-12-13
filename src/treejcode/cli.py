@@ -1,6 +1,10 @@
 """Command-line entry point for treeJcode."""
 
+import argparse
+import asyncio
 import sys
+from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 
 from pydantic import ValidationError
@@ -9,13 +13,27 @@ from treejcode.config import AppConfig
 from treejcode.core import AgentLoop
 from treejcode.llm.base import create_llm_client
 from treejcode.mcp import MCPManager
+from treejcode.memory import MemoryCoordinator, MemoryStore
 from treejcode.security.os_sandbox import OsSandbox
+from treejcode.session import InvalidSessionIdError, SessionManager
 from treejcode.session.manager import ConversationManager
 from treejcode.tools import ToolContext, ToolRegistry, setup_default_tools
 from treejcode.ui.app import TreeJCodeApp
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="treejcode", allow_abbrev=False)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--sessions", action="store_true", help="List saved sessions and exit")
+    modes.add_argument(
+        "--resume",
+        nargs="?",
+        const=True,
+        metavar="SESSION_ID",
+        help="Continue a saved session (latest by default)",
+    )
+    modes.add_argument("--no-session", action="store_true", help="Disable session persistence")
+    args = parser.parse_args(argv)
     try:
         app_config = AppConfig.from_env()
     except ValidationError as exc:
@@ -23,6 +41,32 @@ def main() -> int:
         return 2
 
     config = app_config.llm
+    cwd = Path.cwd()
+    manager = SessionManager(cwd, app_config.security, app_config.session)
+    active = recovered = None
+    try:
+        if args.sessions:
+            print("session_id            last_active (UTC)     messages  preview")
+            for row in asyncio.run(manager.list_sessions()):
+                date = datetime.fromtimestamp(row.last_active_ms / 1000, UTC)
+                print(
+                    f"{row.session_id}  {date:%Y-%m-%d %H:%M:%S}  "
+                    f"{row.message_count:8}  {row.preview}"
+                )
+            return 0
+        if args.resume is not None:
+            sid = None if args.resume is True else args.resume
+            active, recovered = asyncio.run(manager.resume_session(sid))
+        elif args.no_session or not app_config.session.enabled:
+            manager = None
+        elif config.api_key.strip():
+            active = asyncio.run(
+                manager.create_session(provider=config.provider, model=config.model)
+            )
+    except (InvalidSessionIdError, OSError) as exc:
+        print(f"Session error: {exc}", file=sys.stderr)
+        return 2
+
     if not config.api_key.strip():
         fallback = f"{config.provider.upper()}_API_KEY"
         print(f"Set TREEJCODE_API_KEY or {fallback} in the environment or .env.", file=sys.stderr)
@@ -30,9 +74,13 @@ def main() -> int:
 
     client = create_llm_client(config)
     sandbox = OsSandbox(app_config.security)
-    cwd = Path.cwd()
+    store = MemoryStore(cwd, app_config.security, app_config.memory)
     agent = AgentLoop(
         client=client,
+        session_manager=manager,
+        active_session=active,
+        recovered_session=recovered,
+        memory_coordinator=MemoryCoordinator(client, store, manager),
         conversation=ConversationManager(),
         registry=setup_default_tools(ToolRegistry(), bash_command_wrapper=sandbox),
         tool_context=ToolContext(cwd=cwd),

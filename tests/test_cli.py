@@ -162,3 +162,65 @@ def test_main_wires_workspace_mcp_and_context_budget(monkeypatch, local_mcp_serv
     monkeypatch.setattr(cli, "create_llm_client", lambda _: client)
     monkeypatch.setattr(cli.TreeJCodeApp, "run", run)
     assert cli.main() == 0
+
+
+@pytest.fixture(autouse=True)
+def isolate_argv(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["treejcode"])
+
+
+def test_session_cli(tmp_path, monkeypatch, capsys):
+    from treejcode import cli
+    from treejcode.config import SecurityConfig, SessionConfig
+    from treejcode.session import SessionManager
+    from treejcode.session.models import Message
+
+    assert cli.main(["--sessions"]) == 0
+    assert "session_id" in capsys.readouterr().out
+    assert cli.main(["--resume"]) == 2
+    assert "sessions" in capsys.readouterr().err
+    assert cli.main(["--resume", "../x"]) == 2
+    assert "Invalid session ID" in capsys.readouterr().err
+    monkeypatch.setenv("TREEJCODE_API_KEY", "fake")
+    monkeypatch.setattr(cli, "create_llm_client", lambda _: FakeLLMClient())
+    launched = []
+
+    def run(app):
+        async def initialize():
+            await app.agent.initialize_session()
+            launched.append(app.agent.conversation.messages)
+            await app.agent.aclose()
+
+        asyncio.run(initialize())
+
+    monkeypatch.setattr(cli.TreeJCodeApp, "run", run)
+    now = 1_800_000_000_000
+    monkeypatch.setattr("treejcode.session.persistence.now_ms", lambda: now)
+    manager = SessionManager(tmp_path, SecurityConfig(), SessionConfig(), clock=lambda: now)
+    assert cli.main(["--no-session"]) == 0
+    assert not manager.sessions_dir.exists()
+    monkeypatch.setenv("TREEJCODE_SESSION_ENABLED", "false")
+    assert cli.main([]) == 0 and not manager.sessions_dir.exists()
+    monkeypatch.delenv("TREEJCODE_SESSION_ENABLED")
+    assert cli.main([]) == 0
+    assert len(asyncio.run(manager.list_sessions())) == 1
+
+    async def save():
+        nonlocal now
+        first, _ = await manager.resume_session()
+        await first.append_message(Message.user_text("first preview"))
+        now += 1
+        second = await manager.create_session()
+        await second.append_message(Message.user_text("second preview"))
+        return first.session_id
+
+    sid = asyncio.run(save())
+    assert cli.main(["--sessions"]) == 0
+    table = capsys.readouterr().out
+    assert sid in table and "first preview" in table
+    assert cli.main(["--resume", sid]) == 0
+    assert launched[-1][0].text_content() == "first preview"
+    assert cli.main(["--resume"]) == 0
+    assert launched[-1][0].text_content() == "second preview"
+    assert cli.main(["--resume", "20200101-000000-abcd"]) == 2
+    assert "not found" in capsys.readouterr().err

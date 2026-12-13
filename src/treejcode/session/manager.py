@@ -43,11 +43,14 @@ class ConversationManager:
     def total_usage(self) -> TokenUsage:
         return self._total_usage.model_copy()
 
-    def begin_user_turn(self, text: str) -> Message:
+    def validate_user_turn(self) -> None:
         if self._has_pending_user:
             raise ValueError("A user turn is already pending.")
         if self._messages and self._messages[-1].tool_uses():
             raise ValueError("Submit tool results before starting a new user turn.")
+
+    def begin_user_turn(self, text: str) -> Message:
+        self.validate_user_turn()
         message = Message.user_text(text)
         self._messages.append(message)
         return message.model_copy(deep=True)
@@ -119,6 +122,16 @@ class ConversationManager:
             raise ValueError("Empty history or pending tool calls.")
         self._messages = [m.model_copy(deep=True) for m in messages]
         self._last_usage = TokenUsage()
+        return self.messages
+
+    def restore_messages(
+        self, messages: Sequence[Message], *, total_usage: TokenUsage | None = None
+    ) -> tuple[Message, ...]:
+        if messages:
+            self.replace_messages(messages)
+        else:
+            self.clear()
+        self._total_usage = total_usage.model_copy() if total_usage else TokenUsage()
         return self.messages
 
     def clear(self) -> None:
