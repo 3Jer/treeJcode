@@ -29,6 +29,7 @@ class ToolContext:
     cwd: Path
     command_wrapper: CommandWrapper | None = None
     search_root: Path | None = None
+    single_link_only: bool = False
 
 
 class ToolResult(BaseModel):

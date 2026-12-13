@@ -8,6 +8,7 @@ from treejcode.core.prompt.environment import EnvironmentContext
 from treejcode.core.prompt.reminders import PromptContext, ReminderProvider, wrap_system_reminder
 from treejcode.core.prompt.sections import PromptSection, SystemPromptBuilder
 from treejcode.session.models import Message, TextBlock
+from treejcode.session.recovery import repair_message_chain
 
 
 @dataclass(frozen=True)
@@ -43,6 +44,8 @@ class PromptPipeline:
         context: PromptContext,
     ) -> AssembledPrompt:
         projected = tuple(message.model_copy(deep=True) for message in messages)
+        if any(m.role == "user" or m.tool_uses() for m in projected):
+            projected, _ = repair_message_chain(projected, for_request=True)
         prefix_blocks: list[TextBlock] = []
         suffix_blocks: list[TextBlock] = []
         for provider in self._providers:

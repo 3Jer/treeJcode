@@ -116,6 +116,21 @@ class CompactionFailedEvent(BaseModel):
     iteration: int = 0
 
 
+class MemoryUpdatedEvent(BaseModel):
+    type: Literal["memory_updated"] = "memory_updated"
+    source: Literal["extraction", "consolidation"]
+    added: tuple[str, ...] = ()
+    updated: tuple[str, ...] = ()
+    deleted: tuple[str, ...] = ()
+    summary: str = ""
+
+
+class SessionNoticeEvent(BaseModel):
+    type: Literal["session_notice"] = "session_notice"
+    level: Literal["info", "warning"] = "info"
+    message: str
+
+
 type AgentEvent = (
     ThinkingDeltaAgentEvent
     | TextDeltaAgentEvent
@@ -128,5 +143,7 @@ type AgentEvent = (
     | CompactionStartEvent
     | CompactionCompleteEvent
     | CompactionFailedEvent
+    | MemoryUpdatedEvent
+    | SessionNoticeEvent
     | LoopCompleteEvent
 )

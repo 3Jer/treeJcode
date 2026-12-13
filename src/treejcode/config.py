@@ -153,7 +153,59 @@ class CompactionConfig(BaseModel):
     reinject_total_max_tokens: int = Field(default=25_000, ge=512)
 
 
+class SessionConfig(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    enabled: bool = True
+    retention_days: int = Field(default=30, ge=0)  # 0 disables automatic deletion
+    stale_hours: float = Field(default=24.0, gt=0, allow_inf_nan=False)
+
+
+class MemoryConfig(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    instructions_enabled: bool = True
+    max_include_depth: int = Field(default=5, ge=0, le=20)
+    max_instructions_chars: int = Field(default=64_000, ge=1_000)
+
+    auto_memory_enabled: bool = True
+    index_max_lines: int = Field(default=200, ge=10)
+    index_max_bytes: int = Field(default=25_000, ge=1_024)
+    index_entry_max_chars: int = Field(default=150, ge=32)
+
+    consolidation_enabled: bool = True
+    consolidation_interval_hours: float = Field(default=24.0, gt=0, allow_inf_nan=False)
+    consolidation_scan_throttle_minutes: float = Field(default=10.0, ge=0, allow_inf_nan=False)
+    consolidation_min_sessions: int = Field(default=5, ge=1)
+    consolidation_lock_timeout_hours: float = Field(default=1.0, gt=0, allow_inf_nan=False)
+    consolidation_max_iterations: int = Field(default=12, ge=1, le=30)
+
+
+_SESSION_ENV_FIELDS = {
+    "enabled": "TREEJCODE_SESSION_ENABLED",
+    "retention_days": "TREEJCODE_SESSION_RETENTION_DAYS",
+    "stale_hours": "TREEJCODE_SESSION_STALE_HOURS",
+}
+
+_MEMORY_ENV_FIELDS = {
+    "instructions_enabled": "TREEJCODE_INSTRUCTIONS_ENABLED",
+    "max_include_depth": "TREEJCODE_MAX_INCLUDE_DEPTH",
+    "max_instructions_chars": "TREEJCODE_MAX_INSTRUCTIONS_CHARS",
+    "auto_memory_enabled": "TREEJCODE_AUTO_MEMORY_ENABLED",
+    "index_max_lines": "TREEJCODE_MEMORY_INDEX_MAX_LINES",
+    "index_max_bytes": "TREEJCODE_MEMORY_INDEX_MAX_BYTES",
+    "consolidation_enabled": "TREEJCODE_MEMORY_CONSOLIDATION_ENABLED",
+    "consolidation_interval_hours": "TREEJCODE_MEMORY_CONSOLIDATION_INTERVAL_HOURS",
+    "consolidation_scan_throttle_minutes": "TREEJCODE_MEMORY_CONSOLIDATION_SCAN_THROTTLE_MINUTES",
+    "consolidation_min_sessions": "TREEJCODE_MEMORY_CONSOLIDATION_MIN_SESSIONS",
+    "consolidation_lock_timeout_hours": "TREEJCODE_MEMORY_CONSOLIDATION_LOCK_TIMEOUT_HOURS",
+    "consolidation_max_iterations": "TREEJCODE_MEMORY_CONSOLIDATION_MAX_ITERATIONS",
+}
+
+
 class AppConfig(BaseModel):
+    session: SessionConfig = Field(default_factory=SessionConfig)
+    memory: MemoryConfig = Field(default_factory=MemoryConfig)
     llm: LLMConfig
     agent: AgentConfig = Field(default_factory=AgentConfig)
     security: SecurityConfig = Field(default_factory=SecurityConfig)
@@ -188,6 +240,20 @@ class AppConfig(BaseModel):
             field: settings[key] for field, key in _SECURITY_ENV_FIELDS.items() if key in settings
         }
         return cls(
+            session=SessionConfig.model_validate(
+                {
+                    field: settings[key]
+                    for field, key in _SESSION_ENV_FIELDS.items()
+                    if key in settings
+                }
+            ),
+            memory=MemoryConfig.model_validate(
+                {
+                    field: settings[key]
+                    for field, key in _MEMORY_ENV_FIELDS.items()
+                    if key in settings
+                }
+            ),
             compaction=CompactionConfig.model_validate(
                 {
                     field: settings[key]

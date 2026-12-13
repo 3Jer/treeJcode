@@ -152,3 +152,20 @@ def test_projection_without_user_messages_creates_no_messages(tmp_path, messages
     assert assembled.messages == messages
     if messages:
         assert assembled.messages[0] is not messages[0]
+
+
+def test_projection_repairs_dangling_calls_without_mutation(tmp_path):
+    from treejcode.core.prompt import EnvironmentContext, PromptContext, PromptPipeline
+
+    messages = [
+        Message.user_text("go"),
+        Message(role="assistant", content=[ToolUseBlock(id="unfinished", name="ReadFile")]),
+    ]
+    prompt = PromptPipeline().assemble(
+        environment=EnvironmentContext(tmp_path, "test", "2026-12-13"),
+        messages=messages,
+        tools=None,
+        context=PromptContext(tmp_path, "default", "plan.md", 1),
+    )
+    assert len(messages) == 2 and len(prompt.messages) == 3
+    assert prompt.messages[-1].content[0].is_error

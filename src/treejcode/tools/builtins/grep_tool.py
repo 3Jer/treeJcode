@@ -6,6 +6,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
+from treejcode._disk import is_private_file
 from treejcode.tools.base import BaseTool, ToolContext, ToolResult
 from treejcode.tools.builtins._fs import is_binary_file, iter_files, resolve_path, search_target
 
@@ -51,11 +52,17 @@ async def _execute(params: dict[str, Any], ctx: ToolContext) -> ToolResult:
         params.get("include"),
         params.get("case_sensitive", True),
         ctx.search_root,
+        ctx.single_link_only,
     )
 
 
 def _grep(
-    path: Path, pattern: str, include: str | None, case_sensitive: bool, root: Path | None
+    path: Path,
+    pattern: str,
+    include: str | None,
+    case_sensitive: bool,
+    root: Path | None,
+    single_link_only: bool = False,
 ) -> ToolResult:
     try:
         regex = re.compile(pattern, 0 if case_sensitive else re.IGNORECASE)
@@ -80,7 +87,9 @@ def _grep(
         if include is not None and not fnmatchcase(file.name, include):
             continue
         target = search_target(file, root)
-        if target is None or not target.is_file() or is_binary_file(target):
+        if target is None or (single_link_only and not is_private_file(target)):
+            continue
+        if not target.is_file() or is_binary_file(target):
             continue
         relative = file.relative_to(base).as_posix()
         with target.open(encoding="utf-8", errors="replace") as stream:

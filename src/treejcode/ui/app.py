@@ -17,7 +17,9 @@ from treejcode.core import (
     CompactionFailedEvent,
     CompactionStartEvent,
     LoopCompleteEvent,
+    MemoryUpdatedEvent,
     PermissionRequestEvent,
+    SessionNoticeEvent,
     TextDeltaAgentEvent,
     ThinkingDeltaAgentEvent,
     ToolResultEvent,
@@ -109,12 +111,7 @@ class TreeJCodeApp(App[None]):
         self._agent_closed = False
 
     def compose(self) -> ComposeResult:
-        yield ConversationView(
-            *(
-                MessageView(message.role, message.content)
-                for message in self.agent.conversation.messages
-            )
-        )
+        yield ConversationView()
         yield ChatInput()
         yield StatusBar(
             self.agent.provider_name,
@@ -133,6 +130,14 @@ class TreeJCodeApp(App[None]):
                 self._show_notice(
                     f"MCP server '{server.name}' failed to connect: {server.error}", style="dim"
                 )
+        self.agent.set_background_event_listener(self._background_notice)
+        events = await self.agent.initialize_session()
+        transcript = self.query_one(ConversationView)
+        await transcript.mount_all(
+            MessageView(m.role, m.content) for m in self.agent.conversation.messages
+        )
+        for event in events:
+            self._render_event(event, _Reply(self.agent.conversation.total_usage))
         self._update_status(self.agent.conversation.total_usage, "Idle")
         self.query_one(ChatInput).focus()
         self.query_one(ConversationView).follow_latest()
@@ -169,8 +174,26 @@ class TreeJCodeApp(App[None]):
                 self.query_one(ChatInput).read_only = False
                 self._update_status(reply.usage, "Idle")
 
+    def _background_notice(self, event: AgentEvent) -> None:
+        if self._shutting_down:
+            return
+        if isinstance(event, SessionNoticeEvent):
+            self._show_notice(event.message, style="yellow" if event.level == "warning" else "dim")
+        elif isinstance(event, MemoryUpdatedEvent):
+            if event.source == "extraction":
+                detail = ", ".join((*event.added, *event.updated, *event.deleted))
+                notice = f"[Memory saved: {detail}]"
+            else:
+                notice = (
+                    f"[Memory consolidated: +{len(event.added)} "
+                    f"~{len(event.updated)} -{len(event.deleted)}]"
+                )
+            self._show_notice(notice, style="dim")
+
     def _render_event(self, event: AgentEvent, reply: _Reply) -> None:
         match event:
+            case SessionNoticeEvent() | MemoryUpdatedEvent():
+                self._background_notice(event)
             case TextDeltaAgentEvent() | ThinkingDeltaAgentEvent():
                 self._show_delta(event, reply)
             case ToolUseStartEvent():
