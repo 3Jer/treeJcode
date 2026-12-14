@@ -33,6 +33,7 @@ from treejcode.core import (
     MemoryUpdatedEvent,
     PermissionRequestEvent,
     SessionNoticeEvent,
+    SubAgentEvent,
     TextDeltaAgentEvent,
     ThinkingDeltaAgentEvent,
     ToolResultEvent,
@@ -322,7 +323,14 @@ class TreeJCodeApp(App[None]):
     def _background_notice(self, event: AgentEvent) -> None:
         if self._shutting_down:
             return
-        if isinstance(event, HookExecutionEvent):
+        if isinstance(event, SubAgentEvent):
+            detail = f" — {event.message}" if event.message else ""
+            self._show_notice(
+                f"[SubAgent {event.agent_type} ({event.task_id}) · {event.status}] "
+                f"{event.description}{detail}",
+                style="yellow" if event.status in ("failed", "cancelled") else "dim",
+            )
+        elif isinstance(event, HookExecutionEvent):
             if event.status in ("rejected", "failed", "skipped"):
                 self._show_notice(
                     f"[Hook {event.hook_id} · {event.event} · {event.status}] {event.message}",
@@ -343,7 +351,9 @@ class TreeJCodeApp(App[None]):
 
     def _render_event(self, event: AgentEvent, reply: _Reply) -> None:
         match event:
-            case SessionNoticeEvent() | MemoryUpdatedEvent() | HookExecutionEvent():
+            case (
+                SessionNoticeEvent() | MemoryUpdatedEvent() | HookExecutionEvent() | SubAgentEvent()
+            ):
                 self._background_notice(event)
             case TextDeltaAgentEvent() | ThinkingDeltaAgentEvent():
                 self._show_delta(event, reply)

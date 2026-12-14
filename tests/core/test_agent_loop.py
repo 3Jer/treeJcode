@@ -114,7 +114,7 @@ async def test_streams_thinking_text_and_usage_before_committing_turn(tmp_path):
     assert (final.finish_reason, final.iterations, final.final_text) == ("completed", 1, "Answer")
     assert final.total_usage.total_tokens == 8
     assert agent.conversation.messages[1].content[0].signature == "signed"
-    assert [s["name"] for s in client.requests[0].tools] == ["LoadSkill"]
+    assert [s["name"] for s in client.requests[0].tools] == ["LoadSkill", "Agent", "TaskOutput"]
     assert str(tmp_path) in client.requests[0].system_prompt
     assert "OfflineOS" in client.requests[0].system_prompt
     next_events = await _run(agent, "Follow up")
@@ -152,7 +152,7 @@ async def test_four_turn_react_flow_updates_history_and_enabled_schemas(tmp_path
     assert [len(request.messages) for request in client.requests] == [1, 3, 5, 7]
     assert all(
         [schema["name"] for schema in request.tools]
-        == ["ReadFile", "WriteFile", "EditFile", "Glob", "Grep", "LoadSkill"]
+        == ["ReadFile", "WriteFile", "EditFile", "Glob", "Grep", "LoadSkill", "Agent", "TaskOutput"]
         for request in client.requests
     )
     assert [block.tool_use_id for block in _result_blocks(client.requests[2].messages[-1])] == [
@@ -562,7 +562,9 @@ async def test_prompt_snapshots_environment_and_projects_mode_and_custom_reminde
 
     assert collected == [(tmp_path, "OfflineOS")]
     assert contexts == [
-        PromptContext(tmp_path, mode, "plan.md", iteration, ("Probe", "LoadSkill"))
+        PromptContext(
+            tmp_path, mode, "plan.md", iteration, ("Probe", "LoadSkill", "Agent", "TaskOutput")
+        )
         for mode, iteration in (("default", 1), ("plan", 1), ("plan", 2), ("default", 1))
     ]
     assert len({request.system_prompt for request in client.requests}) == 1
@@ -630,6 +632,7 @@ async def test_explicit_pipeline_and_environment_are_used_directly(tmp_path, mon
     agent = AgentLoop(
         *args,
         prompt_pipeline=pipeline,
+        enable_subagents=False,
         enable_skills=False,
         environment=environment,
         config=AgentConfig(mode="plan"),
@@ -1461,7 +1464,7 @@ async def test_command_rules_memory_and_mcp_snapshot(tmp_path, monkeypatch):
     )
     await agent.init_mcp()
     snapshot = await agent.get_status_snapshot()
-    assert (snapshot.enabled_tools_count, snapshot.registered_tools_count) == (6, 7)
+    assert (snapshot.enabled_tools_count, snapshot.registered_tools_count) == (8, 9)
     assert snapshot.mcp_servers[0].name == "demo"
     rule = await agent.add_local_allow_rule("Bash(pytest *)")
     assert await agent.list_permission_rules() == (rule,)

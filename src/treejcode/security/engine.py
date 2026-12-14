@@ -3,6 +3,7 @@
 import re
 import shlex
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,7 @@ from treejcode.security.path_sandbox import (
     SEARCH_TOOLS,
     PathResolutionError,
     allowed_roots,
+    is_agent_write_target,
     is_sensitive_target,
     is_skill_write_target,
     resolve_sandbox_path,
@@ -69,10 +71,31 @@ class PermissionEngine:
         sandbox_auto_allow_active: bool,
     ) -> PermissionDecision:
         """Decide whether a tool call should run, ask, or be denied."""
+        decision = self._evaluate(
+            tool, params, ctx, mode, sandbox_auto_allow_active=sandbox_auto_allow_active
+        )
+        if mode == "dontAsk" and decision.action == "ask":
+            return replace(
+                decision,
+                action="deny",
+                suggested_rule=None,
+                reason=f"{decision.reason} (denied automatically in dontAsk mode)",
+            )
+        return decision
+
+    def _evaluate(
+        self,
+        tool: Tool,
+        params: dict[str, Any],
+        ctx: ToolContext,
+        mode: PermissionMode,
+        *,
+        sandbox_auto_allow_active: bool,
+    ) -> PermissionDecision:
         path = params.get("path", "." if tool.name in SEARCH_TOOLS else None)
         target = None
         out_of_sandbox = False
-        skill_write = False
+        skill_write = agent_write = False
         try:
             if isinstance(path, str) and (tool.category == "write" or tool.name in FILE_TOOLS):
                 target = resolve_sandbox_path(path, ctx.cwd)
@@ -83,6 +106,7 @@ class PermissionEngine:
                         "deny", "sensitive_path", f"Refused write to protected path {path!r}."
                     )
                 if tool.category == "write":
+                    agent_write = is_agent_write_target(path, target, ctx.cwd, self.store.config)
                     skill_write = is_skill_write_target(path, target, ctx.cwd, self.store.config)
             if (
                 tool.name == "Bash"
@@ -129,11 +153,13 @@ class PermissionEngine:
                 f"Tool '{tool.name}' is not allowed in plan mode for this input. "
                 f"Plan mode only allows writing to '{self._plan_file}'.",
             )
-        if skill_write:
+        if skill_write or agent_write:
+            directory = "skills" if skill_write else "agents"
             return PermissionDecision(
                 "ask",
                 "sensitive_path",
-                f"Writing to protected skills directory {path!r} requires explicit confirmation.",
+                f"Writing to protected {directory} directory {path!r} "
+                "requires explicit confirmation.",
                 suggested_rule=None,
                 rewritten_params=rewritten,
                 out_of_sandbox=True,
@@ -158,7 +184,11 @@ class PermissionEngine:
                 matched_rule=rule.rule,
                 rewritten_params=rewritten,
             )
-        if sandbox_auto_allow_active and tool.name == "Bash" and mode in ("default", "acceptEdits"):
+        if (
+            sandbox_auto_allow_active
+            and tool.name == "Bash"
+            and mode in ("default", "acceptEdits", "dontAsk")
+        ):
             return PermissionDecision(
                 "allow", "os_sandbox_auto_allow", "Bash will run in the OS sandbox."
             )

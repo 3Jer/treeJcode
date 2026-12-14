@@ -162,7 +162,9 @@ async def test_escape_cancels_stream_keeps_app_open_and_allows_next_turn(tmp_pat
     client = FakeLLMClient([reply(), [TextDeltaEvent(delta="New answer"), MessageDoneEvent()]])
     conversation = ConversationManager()
     async with TreeJCodeApp(
-        _agent(client, tmp_path, conversation=conversation, enable_skills=False)
+        _agent(
+            client, tmp_path, conversation=conversation, enable_skills=False, enable_subagents=False
+        )
     ).run_test() as pilot:
         await _send(pilot, "Interrupted question")
         await asyncio.wait_for(waiting.wait(), timeout=2)
@@ -599,6 +601,8 @@ async def test_mcp_startup_shows_dim_failure_and_keeps_healthy_tools(tmp_path, l
             assert "Ready" in _transcript(pilot)
             assert [schema["name"] for schema in client.requests[0].tools] == [
                 "LoadSkill",
+                "Agent",
+                "TaskOutput",
                 "mcp__notes__lookup",
             ]
     finally:
@@ -1126,7 +1130,14 @@ async def test_hooks_ui(tmp_path):
     reject: true
     action: {type: prompt, message: 'blocked $FILE_PATH'}
 """)
-    client = FakeLLMClient(
+
+    class HookClient(FakeLLMClient):
+        def stream_chat(self, **kwargs):
+            if kwargs["messages"][0].text_content() == "hi":
+                self._responses.appendleft([TextDeltaEvent(delta="checked"), MessageDoneEvent()])
+            return super().stream_chat(**kwargs)
+
+    client = HookClient(
         [
             [
                 ToolUseEvent(id="w", name="WriteFile", input={"path": "out", "content": "x"}),
@@ -1153,7 +1164,45 @@ async def test_hooks_ui(tmp_path):
         await pilot.pause()
         assert not pilot.app.query(PermissionPromptView)
         assert "refused out" in _transcript(pilot)
-        assert "not configured" in _transcript(pilot)
+        assert "not configured" not in _transcript(pilot)
+        assert "done" in _transcript(pilot)
         assert "not configured" not in repr(agent.conversation.messages)
-        assert len(client.requests) == 2 and not (tmp_path / "out").exists()
+        assert len(client.requests) == 3 and not (tmp_path / "out").exists()
     assert (tmp_path / "closed").exists()
+
+
+async def test_agents_ui_preserves_input(tmp_path):
+    from treejcode.ui.app import TreeJCodeApp
+    from treejcode.ui.widgets import ChatInput, MessageView
+
+    client = FakeLLMClient([[ErrorEvent(message="offline failure")]])
+    agent = _agent(client, tmp_path)
+    async with TreeJCodeApp(agent).run_test() as pilot:
+        for cmd, expected in [
+            ("/agents list", "Explore"),
+            ("/agents show Plan", "reference files"),
+            ("/agents reload", "重新加载"),
+            ("/permission mode dontAsk", "dontAsk"),
+        ]:
+            await _send(pilot, cmd)
+            await pilot.pause()
+            assert expected in _transcript(pilot)
+        assert agent.mode == "dontAsk"
+        area = pilot.app.query_one(ChatInput)
+        area.load_text("unfinished draft")
+        manager = agent.subagent_manager
+        await manager.invoke(
+            dict(subagent_type="Plan", prompt="go", description="inspect", run_in_background=True)
+        )
+        (record,) = manager.list_records()
+        await record.task
+        await pilot.pause()
+        assert "SubAgent Plan" in _transcript(pilot) and "offline failure" in _transcript(pilot)
+        assert area.text == "unfinished draft" and "State: Idle" in _status(pilot)
+        assert len(client.requests) == 1
+        assert any(
+            s.style == "yellow" for v in pilot.app.query(MessageView) for s in v.content.spans
+        )
+        await _send(pilot, "/agents tasks")
+        await pilot.pause()
+        assert record.task_id in _transcript(pilot).split("Assistant")[-1]

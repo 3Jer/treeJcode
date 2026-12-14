@@ -11,7 +11,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from treejcode.config import AgentConfig, AgentMode, CompactionConfig, HookConfig, SkillConfig
+from treejcode.config import (
+    AgentConfig,
+    AgentMode,
+    CompactionConfig,
+    HookConfig,
+    SkillConfig,
+    SubAgentConfig,
+)
 from treejcode.core._cancellation import Cancellation, RunCancelled, join_tasks
 from treejcode.core.compaction import (
     CompactionResult,
@@ -37,6 +44,7 @@ from treejcode.core.events import (
     LoopCompleteEvent,
     PermissionRequestEvent,
     SessionNoticeEvent,
+    SubAgentEvent,
     TextDeltaAgentEvent,
     ThinkingDeltaAgentEvent,
     TurnCompleteEvent,
@@ -121,6 +129,8 @@ if TYPE_CHECKING:
     from treejcode.mcp.models import MCPServerStatus
     from treejcode.memory.coordinator import MemoryCoordinator
     from treejcode.memory.store import ExtractionResult, MemoryEntry
+    from treejcode.multiagent.manager import SubAgentManager
+    from treejcode.multiagent.models import QuerySource, SubAgentOutcome, SubAgentSpawnSpec
 
 type _StreamItem = StreamEvent | Exception | asyncio.CancelledError | None
 
@@ -146,6 +156,8 @@ class AgentStatusSnapshot:
     session_path: Path | None
     skills_count: int = 0
     hooks_count: int = 0
+    agents_count: int = 0
+    running_subagents_count: int = 0
 
 
 class _ResponseError(RuntimeError):
@@ -222,18 +234,35 @@ class AgentLoop:
         hook_engine: HookEngine | None = None,
         agent_hook_runner: AgentHookRunner | None = None,
         enable_hooks: bool = True,
+        subagent_config: SubAgentConfig | None = None,
+        subagent_manager: SubAgentManager | None = None,
+        enable_subagents: bool = True,
+        query_source: QuerySource = "main",
+        subagent_depth: int = 0,
+        verbatim_system_prompt: str | None = None,
+        fixed_tool_schemas: tuple[dict[str, Any], ...] | None = None,
         model_override: str | None = None,
         static_allowed_tools: frozenset[str] | None = None,
         read_only_roots: Callable[[], Sequence[Path]] | Sequence[Path] = (),
         on_background_event: Callable[[AgentEvent], None] | None = None,
     ) -> None:
+        from treejcode.multiagent.manager import SubAgentManager
+        from treejcode.multiagent.runner import SubAgentHookRunner
+        from treejcode.multiagent.tool import AgentTool, TaskOutputTool
+
+        self._query_source = query_source
+        self._subagent_depth = subagent_depth
+        self._subagent_config = subagent_config or SubAgentConfig()
+        self._verbatim_system_prompt = verbatim_system_prompt
+        self._fixed_tool_schemas = fixed_tool_schemas
+        self._turn_fork_snapshot = None
         self._session_manager = session_manager
         self._active_session = active_session
         self._recovered_session = recovered_session
         self._memory = memory_coordinator
         self._initialized = False
         self._initializing = asyncio.Lock()
-        self._notices: list[SessionNoticeEvent | HookExecutionEvent] = []
+        self._notices: list[SessionNoticeEvent | HookExecutionEvent | SubAgentEvent] = []
         self.set_background_event_listener(on_background_event)
         self._session_id = session_id or (
             active_session.session_id if active_session else uuid4().hex[:12]
@@ -257,8 +286,13 @@ class AgentLoop:
         self._client = client
         self._conversation = conversation
         # A reused registry may hold callbacks bound to a different workspace.
-        if isinstance(registry.get("LoadSkill"), LoadSkillTool):
-            registry = registry.scoped(lambda name: name != "LoadSkill")
+        stale = {
+            tool.name
+            for tool in registry.list_tools(enabled_only=False)
+            if isinstance(tool, (LoadSkillTool, AgentTool, TaskOutputTool))
+        }
+        if stale:
+            registry = registry.scoped(lambda name: name not in stale)
         self._registry = registry
         self._tool_context = tool_context
         self._config = config.model_copy() if config is not None else AgentConfig()
@@ -321,24 +355,140 @@ class AgentLoop:
                         manager, on_inline_loaded=self._activate_inline, run_fork=self._run_fork
                     )
                 )
+        self._subagent_manager = None
+        self._subagent_provider = None
+        if enable_subagents and self._subagent_config.enabled:
+            self._subagent_manager = subagent_manager or SubAgentManager(
+                self.cwd,
+                self._security_config,
+                self._subagent_config,
+                self,
+                on_event=self._on_subagent_event,
+                on_usage=conversation.record_usage,
+            )
+            if registry.get("Agent") is None:
+                registry.register(AgentTool(self._subagent_manager, self._delegation_context))
+            if registry.get("TaskOutput") is None and query_source in ("main", "fork"):
+                registry.register(
+                    TaskOutputTool(self._subagent_manager, lambda: self._turn_cancel_event)
+                )
+            if query_source == "main":
+                self._subagent_provider = self._subagent_manager.reminder_provider
+                self._prompt_pipeline = self._prompt_pipeline.with_provider(self._subagent_provider)
         self._startup_emitted = False
         self._closed = False
         self._hook_engine = None
         self._hook_reminder_provider = None
         if enable_hooks:
+            if agent_hook_runner is None and query_source != "hook_agent":
+                agent_hook_runner = SubAgentHookRunner(self, self._subagent_config)
             self._hook_engine = hook_engine or HookEngine(
                 self.cwd, self._security_config, hook_config, agent_runner=agent_hook_runner
             )
-            self._hook_engine.add_execution_listener(self._on_hook_execution)
+            if query_source == "main":
+                self._hook_engine.add_execution_listener(self._on_hook_execution)
             self._hook_reminder_provider = self._hook_engine.reminder_provider
             self._prompt_pipeline = self._prompt_pipeline.with_provider(
                 self._hook_reminder_provider
             )
         self._permissions: PermissionMiddleware | None = None
+        self._approval_lock = asyncio.Lock()
         self._approval_handler = approval_handler
         self._interactive_permissions = interactive_permissions
         self._pending_permissions: dict[str, asyncio.Future[ApprovalChoice]] = {}
         self._running = False
+
+    @property
+    def subagent_manager(self) -> SubAgentManager | None:
+        return self._subagent_manager
+
+    def _on_subagent_event(self, event: SubAgentEvent) -> None:
+        if self._listener:
+            self._listener(event)
+        else:
+            self._notices.append(event)
+
+    def _delegation_context(self) -> dict[str, Any]:
+        return dict(
+            query_source=self._query_source,
+            depth=self._subagent_depth,
+            parent_messages=self._conversation.messages,
+            parent_tools=[
+                tool for tool in self._registry.list_tools() if self._tool_allowed(tool.name)
+            ],
+            parent_mode=self.mode,
+            fork_snapshot=self._turn_fork_snapshot,
+            cancel_event=self._turn_cancel_event,
+        )
+
+    async def run_spec(
+        self, spec: SubAgentSpawnSpec, *, cancel_event: asyncio.Event | None = None
+    ) -> SubAgentOutcome:
+        from treejcode.multiagent.runner import run_child_loop_to_completion
+
+        child = self._spawn_child_loop(spec)
+        outcome = await run_child_loop_to_completion(child, spec, cancel_event=cancel_event)
+        if spec.query_source == "hook_agent":
+            self._conversation.record_usage(outcome.usage)
+        return outcome
+
+    def _spawn_child_loop(self, spec: SubAgentSpawnSpec) -> AgentLoop:
+        mode = spec.permission_mode or self.mode
+        if self.mode == "plan" and mode != "dontAsk":
+            mode = "plan"
+        fork = spec.context_mode == "fork"
+        allowed = spec.allowed_tool_names
+        registry = self._registry.scoped(lambda name: allowed is None or name in allowed)
+        conversation = ConversationManager()
+        if fork:
+            conversation.replace_messages(spec.seeded_messages)
+        hooks = (
+            self._hook_engine.fork_for_subagent()
+            if spec.enable_hooks and self._hook_engine
+            else None
+        )
+        interactive = (
+            not spec.background and mode != "dontAsk" and spec.query_source != "hook_agent"
+        )
+        handler = (self._approval_handler or self._turn_approval) if interactive else None
+        child = AgentLoop(
+            self._client,
+            conversation,
+            registry,
+            self._tool_context,
+            config=self._config.model_copy(update={"mode": mode, "max_iterations": spec.max_turns}),
+            environment=self._environment,
+            os_name=self._os_name,
+            security_config=self._security_config,
+            sandbox=self._sandbox,
+            context_window_tokens=self.context_window_tokens,
+            compaction_config=self._compactor.config,
+            approval_handler=handler,
+            interactive_permissions=interactive and handler is not None,
+            enable_skills=False,
+            enable_hooks=hooks is not None,
+            hook_engine=hooks,
+            enable_subagents=fork or bool(allowed and "Agent" in allowed),
+            subagent_config=self._subagent_config,
+            query_source=spec.query_source,
+            subagent_depth=spec.depth,
+            base_system_prompt=spec.system_prompt,
+            verbatim_system_prompt=spec.system_prompt if fork else None,
+            fixed_tool_schemas=spec.fork_snapshot.tools if spec.fork_snapshot else None,
+            model_override=spec.model_override or self._model_override,
+            static_allowed_tools=(
+                frozenset(t["name"] for t in spec.fork_snapshot.tools)
+                if spec.fork_snapshot
+                else allowed
+            ),
+            read_only_roots=self._read_only_roots,
+            on_background_event=self._on_subagent_event,
+        )
+        if interactive:
+            # The parent TUI can display only one active approval at a time.
+            child._approval_lock = self._approval_lock
+            child._pending_permissions = self._pending_permissions
+        return child
 
     @property
     def hook_engine(self) -> HookEngine | None:
@@ -391,11 +541,15 @@ class AgentLoop:
             await self._hook_engine.initialize()
             await self._fire("compact", message=trigger)
 
-    async def _switch_hooks(self) -> None:
+    async def _end_session(self) -> None:
+        if self._subagent_manager:
+            await self._subagent_manager.cancel_all()
+            self._notices = [n for n in self._notices if not isinstance(n, SubAgentEvent)]
         if self._hook_engine:
             await self._hook_engine.initialize()
             if self._initialized:
                 await self._fire("session_end")
+            await self._hook_engine.cancel_agent_tasks()
             self._hook_engine.reset_session_state()
 
     @property
@@ -436,6 +590,8 @@ class AgentLoop:
             return await self.init_skills(registry), self.skill_warnings()
 
     def _tool_allowed(self, name: str) -> bool:
+        if name in ("Agent", "TaskOutput") and self._subagent_manager is None:
+            return False
         if name == "LoadSkill" and self._skill_manager is None:
             return False
         return is_tool_allowed(name, self._static_allowed_tools) and is_tool_allowed(
@@ -483,6 +639,7 @@ class AgentLoop:
             context_window_tokens=self.context_window_tokens,
             compaction_config=self._compactor.config,
             enable_skills=False,
+            enable_subagents=False,
             enable_hooks=False,
             model_override=meta.model,
             static_allowed_tools=allowed,
@@ -647,6 +804,12 @@ class AgentLoop:
             compaction_circuit_open=self.compaction_circuit_open,
             skills_count=len(self.list_skills()),
             hooks_count=len(self.list_hooks()),
+            agents_count=len(self._subagent_manager.list_definitions())
+            if self._subagent_manager
+            else 0,
+            running_subagents_count=self._subagent_manager.running_count
+            if self._subagent_manager
+            else 0,
             registered_tools_count=len(self._registry.list_tools(enabled_only=False)),
             enabled_tools_count=len(self._registry.list_tools()),
             mcp_servers=self._mcp_manager.statuses if self._mcp_manager else (),
@@ -691,6 +854,8 @@ class AgentLoop:
 
     async def initialize_session(self) -> tuple[AgentEvent, ...]:
         async with self._initializing:
+            if self._subagent_manager:
+                await self._subagent_manager.initialize()
             if self._skill_manager and not self._skill_manager.generation:
                 await self._skill_manager.initialize()
             if self._initialized:
@@ -784,7 +949,7 @@ class AgentLoop:
                     active = await self._session_manager.create_session(
                         provider=self.provider_name, model=self.model_name
                     )
-                await self._switch_hooks()
+                await self._end_session()
                 self._active_session = active
                 self._session_id = active.session_id if active else uuid4().hex[:12]
                 self._recovered_session = None
@@ -803,7 +968,7 @@ class AgentLoop:
         with self._exclusive_operation():
             async with self._initializing:
                 active, recovered = await self._require_sessions().resume_session(session_id)
-                await self._switch_hooks()
+                await self._end_session()
                 self._active_session = active
                 self._session_id = active.session_id
                 self._recovered_session = recovered
@@ -833,7 +998,7 @@ class AgentLoop:
                 SessionNoticeEvent(level="warning", message=f"Session or memory I/O failed: {exc}")
             )
 
-    def _take_notices(self) -> list[SessionNoticeEvent | HookExecutionEvent]:
+    def _take_notices(self) -> list[SessionNoticeEvent | HookExecutionEvent | SubAgentEvent]:
         notices, self._notices = self._notices, []
         return notices
 
@@ -941,7 +1106,7 @@ class AgentLoop:
         return await self._mcp_manager.initialize(self._registry)
 
     async def set_sandbox_mode(self, mode: SandboxMode) -> SandboxStatus:
-        if self._running:
+        if self._running or (self._subagent_manager and self._subagent_manager.running_count):
             raise RuntimeError("Cannot change sandbox mode while AgentLoop is running.")
         return await self._sandbox.set_mode(mode)
 
@@ -960,6 +1125,13 @@ class AgentLoop:
         if self._closed:
             return
         self._closed = True
+        try:
+            if self._subagent_manager:
+                await self._subagent_manager.aclose()
+        finally:
+            await self._shutdown()
+
+    async def _shutdown(self) -> None:
         for pending in self._pending_permissions.values():
             pending.cancel()
         try:
@@ -991,6 +1163,7 @@ class AgentLoop:
         *,
         cancel_event: asyncio.Event | None = None,
         initial_inline_skill: SkillDocument | None = None,
+        use_pending_turn: bool = False,
     ) -> AsyncGenerator[AgentEvent, None]:
         if self._running:
             raise RuntimeError("AgentLoop is already running.")
@@ -1002,12 +1175,18 @@ class AgentLoop:
         try:
             for event in await self.initialize_session():
                 yield event
-            self._conversation.validate_user_turn()
-            if self._active_session:
-                await self._guard_io(
-                    self._active_session.append_message(Message.user_text(user_message))
-                )
-            self._conversation.begin_user_turn(user_message)
+            if use_pending_turn:
+                if not self._conversation.has_pending_user_turn:
+                    raise ValueError(
+                        "use_pending_turn=True requires a pending user message in conversation."
+                    )
+            else:
+                self._conversation.validate_user_turn()
+                if self._active_session:
+                    await self._guard_io(
+                        self._active_session.append_message(Message.user_text(user_message))
+                    )
+                self._conversation.begin_user_turn(user_message)
             self._turn_cancel_event = cancel_event
             if initial_inline_skill is not None:
                 self._activate_inline(initial_inline_skill)
@@ -1030,7 +1209,14 @@ class AgentLoop:
                         prompt = await self._assemble_prompt(iteration, cancellation)
                         provider = self._hook_reminder_provider
                         sent = provider.pending_count if provider else 0
-                        trigger = self._compactor.trigger_for(prompt)
+                        subagents = self._subagent_provider
+                        sent_subagent = subagents.pending_count if subagents else 0
+                        received = False
+                        trigger = (
+                            None
+                            if use_pending_turn and iteration == 1
+                            else self._compactor.trigger_for(prompt)
+                        )
                         try:
                             for attempt in range(2):
                                 if trigger:
@@ -1046,6 +1232,7 @@ class AgentLoop:
                                             iteration, cancellation
                                         )
                                         sent = provider.pending_count if provider else 0
+                                        sent_subagent = subagents.pending_count if subagents else 0
                                     yield self._compaction_event(result, iteration)
                                 for notice in self._take_notices():
                                     yield notice
@@ -1057,6 +1244,7 @@ class AgentLoop:
                                     ) as stream:
                                         async for event in stream:
                                             yield event
+                                    received = True
                                     break
                                 except _ResponseError as exc:
                                     if (
@@ -1081,6 +1269,8 @@ class AgentLoop:
                         finally:
                             if provider:
                                 provider.drain_pending_suffix(sent)
+                            if subagents and received:
+                                subagents.drain_pending(sent_subagent)
                         stop_reason = accumulator.stop_reason
                         has_calls = classify_turn(blocks, stop_reason) == TurnDecision.CONTINUE
                         iteration_limit = has_calls and iteration == self._config.max_iterations
@@ -1123,6 +1313,14 @@ class AgentLoop:
                             final_text = text
                             break
 
+                        if self._subagent_manager:
+                            from treejcode.multiagent.models import ForkParentSnapshot
+
+                            self._turn_fork_snapshot = ForkParentSnapshot(
+                                prompt.system_prompt,
+                                prompt.tools or (),
+                                (*prompt.messages, assistant),
+                            )
                         batches = partition_tool_calls(tool_uses, self._registry)
                         policy_error = await cancellation.wait(self._load_permissions())
                         tool_queue: ToolEventQueue = asyncio.Queue()
@@ -1152,6 +1350,7 @@ class AgentLoop:
                                 for notice in self._take_notices():
                                     yield notice
                                 yield event
+                        self._turn_fork_snapshot = None
                         ordered = await cancellation.wait(
                             enforce_turn_result_budget(
                                 [results[call.id] for call in tool_uses],
@@ -1195,6 +1394,7 @@ class AgentLoop:
                 if finish_reason == "completed" and self._memory:
                     self._memory.schedule_post_turn(user_message, final_text, touched)
         finally:
+            self._turn_fork_snapshot = None
             self._turn_approval = None
             self._turn_allowed_tools = None
             self._turn_cancel_event = None
@@ -1247,6 +1447,10 @@ class AgentLoop:
                 available_tools=available_tools,
             ),
         )
+        if self._verbatim_system_prompt is not None:
+            prompt = replace(prompt, system_prompt=self._verbatim_system_prompt)
+        if self._fixed_tool_schemas is not None:
+            prompt = replace(prompt, tools=self._fixed_tool_schemas)
         self._estimated_tokens = self._compactor.estimate(prompt)
         return prompt
 
@@ -1364,6 +1568,7 @@ class AgentLoop:
                 get_mode=lambda: self.mode,
                 sandbox_auto_allow=lambda: self.sandbox_status.effective_mode == "auto_allow",
                 approval_handler=self._approval_handler,
+                approval_lock=self._approval_lock,
             )
         return None
 

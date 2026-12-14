@@ -23,7 +23,9 @@ HARD_SENSITIVE_NAMES = (
 
 
 SKILL_DIR_NAME = "skills"
-SENSITIVE_NAMES = (*HARD_SENSITIVE_NAMES, SKILL_DIR_NAME)
+AGENT_DIR_NAME = "agents"
+PROTECTED_DIR_NAMES = (SKILL_DIR_NAME, AGENT_DIR_NAME)
+SENSITIVE_NAMES = (*HARD_SENSITIVE_NAMES, *PROTECTED_DIR_NAMES)
 
 
 class PathResolutionError(ValueError):
@@ -81,7 +83,8 @@ def _matches_protected_path(
             canonical = canonical_root / name
             paths = (root / name, canonical, resolve_sandbox_path(str(canonical), cwd))
             if any(
-                candidate == path or (name == SKILL_DIR_NAME and candidate.is_relative_to(path))
+                candidate == path
+                or (name in PROTECTED_DIR_NAMES and candidate.is_relative_to(path))
                 for candidate in (lexical, resolved)
                 for path in paths
             ):
@@ -95,3 +98,7 @@ def is_sensitive_target(raw_path: str, resolved: Path, cwd: Path, config: Securi
 
 def is_skill_write_target(raw_path: str, resolved: Path, cwd: Path, config: SecurityConfig) -> bool:
     return _matches_protected_path(raw_path, resolved, cwd, config, (SKILL_DIR_NAME,))
+
+
+def is_agent_write_target(raw_path: str, resolved: Path, cwd: Path, config: SecurityConfig) -> bool:
+    return _matches_protected_path(raw_path, resolved, cwd, config, (AGENT_DIR_NAME,))

@@ -65,9 +65,9 @@ async def execute_tool_batches(
         async def execute_timed(work: Callable[[], Awaitable[ToolResult]]) -> ToolResult:
             nonlocal duration
             start = time.monotonic()
-            # Forked skills time each child tool separately. A parent deadline
+            # Delegated loops time each child tool separately. A parent deadline
             # would also expire while the child is waiting for a human decision.
-            timeout = None if call.name == "LoadSkill" else config.tool_timeout_seconds
+            timeout = None if call.name in ("LoadSkill", "Agent") else config.tool_timeout_seconds
             try:
                 result = (
                     await work() if timeout is None else await asyncio.wait_for(work(), timeout)

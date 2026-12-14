@@ -32,12 +32,13 @@ class PermissionMiddleware:
         get_mode: Callable[[], PermissionMode] = lambda: "default",
         sandbox_auto_allow: Callable[[], bool] = lambda: False,
         approval_handler: ApprovalHandler | None = None,
+        approval_lock: asyncio.Lock | None = None,
     ) -> None:
         self._engine = engine
         self._get_mode = get_mode
         self._sandbox_auto_allow = sandbox_auto_allow
         self._approval_handler = approval_handler
-        self._approval_lock = asyncio.Lock()
+        self._approval_lock = approval_lock or asyncio.Lock()
 
     @property
     def engine(self) -> PermissionEngine:

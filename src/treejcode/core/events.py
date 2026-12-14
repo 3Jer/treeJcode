@@ -140,6 +140,20 @@ class HookExecutionEvent(BaseModel):
     message: str = ""
 
 
+type SubAgentEventStatus = Literal["started", "completed", "failed", "cancelled"]
+
+
+class SubAgentEvent(BaseModel):
+    type: Literal["subagent"] = "subagent"
+    task_id: str
+    agent_type: str  # Definition name or "fork"
+    description: str
+    background: bool
+    status: SubAgentEventStatus
+    iterations: int = 0
+    message: str = ""
+
+
 type AgentEvent = (
     ThinkingDeltaAgentEvent
     | TextDeltaAgentEvent
@@ -153,6 +167,7 @@ type AgentEvent = (
     | CompactionCompleteEvent
     | CompactionFailedEvent
     | MemoryUpdatedEvent
+    | SubAgentEvent
     | HookExecutionEvent
     | SessionNoticeEvent
     | LoopCompleteEvent

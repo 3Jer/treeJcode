@@ -93,6 +93,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         compaction_config=app_config.compaction,
         skill_config=app_config.skills,
         hook_config=app_config.hooks,
+        subagent_config=app_config.subagents,
         context_window_tokens=config.context_window_tokens,
         base_system_prompt=config.system_prompt,
         security_config=app_config.security,
