@@ -131,6 +131,15 @@ class SessionNoticeEvent(BaseModel):
     message: str
 
 
+class HookExecutionEvent(BaseModel):
+    type: Literal["hook_execution"] = "hook_execution"
+    hook_id: str
+    event: str
+    action_type: str
+    status: Literal["succeeded", "rejected", "failed", "skipped", "scheduled"]
+    message: str = ""
+
+
 type AgentEvent = (
     ThinkingDeltaAgentEvent
     | TextDeltaAgentEvent
@@ -144,6 +153,7 @@ type AgentEvent = (
     | CompactionCompleteEvent
     | CompactionFailedEvent
     | MemoryUpdatedEvent
+    | HookExecutionEvent
     | SessionNoticeEvent
     | LoopCompleteEvent
 )

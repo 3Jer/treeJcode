@@ -216,6 +216,7 @@ characters per line, <= {self.config.index_max_lines} lines and
             ),
             compaction_config=CompactionConfig(enabled=False, spill_enabled=False),
             interactive_permissions=False,
+            enable_hooks=False,
             mcp_manager=None,
         )
         # The main loop owns the shared client. This worker owns no persistent transports.

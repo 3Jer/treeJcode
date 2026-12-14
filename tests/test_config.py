@@ -270,3 +270,24 @@ def test_memory_config(monkeypatch):
     monkeypatch.setenv("TREEJCODE_SESSION_STALE_HOURS", "nan")
     with pytest.raises(ValidationError):
         AppConfig.from_env()
+
+
+def test_hooks_config(monkeypatch):
+    from treejcode.config import AppConfig
+
+    defaults = AppConfig.from_env().hooks
+    assert defaults.enabled and defaults.allow_project_hooks
+    assert (
+        defaults.default_timeout_seconds,
+        defaults.max_output_bytes,
+        defaults.drain_timeout_seconds,
+    ) == (10, 65536, 5)
+    monkeypatch.setenv("TREEJCODE_HOOKS_ENABLED", "0")
+    monkeypatch.setenv("TREEJCODE_ALLOW_PROJECT_HOOKS", "false")
+    monkeypatch.setenv("TREEJCODE_HOOK_DEFAULT_TIMEOUT", "1.5")
+    config = AppConfig.from_env()
+    assert not config.hooks.enabled and not config.hooks.allow_project_hooks
+    assert config.hooks.default_timeout_seconds == 1.5
+    monkeypatch.setenv("TREEJCODE_HOOK_DEFAULT_TIMEOUT", "inf")
+    with pytest.raises(ValidationError):
+        AppConfig.from_env()

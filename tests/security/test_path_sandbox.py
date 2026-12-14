@@ -78,6 +78,9 @@ def test_all_file_tools_require_approval_for_outside_path(policy, name):
         "config.json",
         "config.yaml",
         "config.yml",
+        "config.local.yaml",
+        "config.local.yml",
+        "config.local.json",
         "permissions.json",
         "permissions.local.json",
         "permissions.yaml",
@@ -115,7 +118,12 @@ def test_sensitive_write_denied_through_alias_in_both_directions(policy):
     (config_dir / "config.json").symlink_to(redirected)
     (ctx.cwd / "alias").symlink_to(config_dir, target_is_directory=True)
     engine = PermissionEngine(RuleStore(ctx.cwd, config))
-    for path in ("alias/config.yaml", "redirected", ".treejcode/config.json"):
+    for path in (
+        "alias/config.yaml",
+        "alias/config.local.yaml",
+        "redirected",
+        ".treejcode/config.json",
+    ):
         decision = engine.evaluate(
             registry.get("WriteFile"),
             {"path": path},

@@ -28,6 +28,7 @@ from treejcode.core import (
     CompactionCompleteEvent,
     CompactionFailedEvent,
     CompactionStartEvent,
+    HookExecutionEvent,
     LoopCompleteEvent,
     MemoryUpdatedEvent,
     PermissionRequestEvent,
@@ -185,6 +186,7 @@ class TreeJCodeApp(App[None]):
                     f"MCP server '{server.name}' failed to connect: {server.error}", style="dim"
                 )
         self.agent.set_background_event_listener(self._background_notice)
+        await self.agent.emit_startup()
         events = await self.agent.initialize_session()
         await self.agent.init_skills(self.command_registry)
         await self._mount_history()
@@ -320,7 +322,13 @@ class TreeJCodeApp(App[None]):
     def _background_notice(self, event: AgentEvent) -> None:
         if self._shutting_down:
             return
-        if isinstance(event, SessionNoticeEvent):
+        if isinstance(event, HookExecutionEvent):
+            if event.status in ("rejected", "failed", "skipped"):
+                self._show_notice(
+                    f"[Hook {event.hook_id} · {event.event} · {event.status}] {event.message}",
+                    style="dim",
+                )
+        elif isinstance(event, SessionNoticeEvent):
             self._show_notice(event.message, style="yellow" if event.level == "warning" else "dim")
         elif isinstance(event, MemoryUpdatedEvent):
             if event.source == "extraction":
@@ -335,7 +343,7 @@ class TreeJCodeApp(App[None]):
 
     def _render_event(self, event: AgentEvent, reply: _Reply) -> None:
         match event:
-            case SessionNoticeEvent() | MemoryUpdatedEvent():
+            case SessionNoticeEvent() | MemoryUpdatedEvent() | HookExecutionEvent():
                 self._background_notice(event)
             case TextDeltaAgentEvent() | ThinkingDeltaAgentEvent():
                 self._show_delta(event, reply)

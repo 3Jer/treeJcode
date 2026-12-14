@@ -220,7 +220,25 @@ class SkillConfig(BaseModel):
     reinject_total_max_tokens: int = Field(default=15_000, ge=512)
 
 
+_HOOK_ENV_FIELDS = {
+    "enabled": "TREEJCODE_HOOKS_ENABLED",
+    "allow_project_hooks": "TREEJCODE_ALLOW_PROJECT_HOOKS",
+    "default_timeout_seconds": "TREEJCODE_HOOK_DEFAULT_TIMEOUT",
+}
+
+
+class HookConfig(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    enabled: bool = True
+    allow_project_hooks: bool = True
+    default_timeout_seconds: float = Field(default=10.0, gt=0, allow_inf_nan=False)
+    max_output_bytes: int = Field(default=65_536, ge=1024)
+    drain_timeout_seconds: float = Field(default=5.0, gt=0, allow_inf_nan=False)
+
+
 class AppConfig(BaseModel):
+    hooks: HookConfig = Field(default_factory=HookConfig)
     skills: SkillConfig = Field(default_factory=SkillConfig)
     session: SessionConfig = Field(default_factory=SessionConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
@@ -258,6 +276,9 @@ class AppConfig(BaseModel):
             field: settings[key] for field, key in _SECURITY_ENV_FIELDS.items() if key in settings
         }
         return cls(
+            hooks=HookConfig.model_validate(
+                {field: settings[key] for field, key in _HOOK_ENV_FIELDS.items() if key in settings}
+            ),
             skills=SkillConfig.model_validate(
                 {
                     field: settings[key]
