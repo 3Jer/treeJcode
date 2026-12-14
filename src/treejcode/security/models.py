@@ -6,7 +6,7 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict
 
-type PermissionMode = Literal["default", "acceptEdits", "plan", "bypassPermissions"]
+type PermissionMode = Literal["default", "acceptEdits", "plan", "dontAsk", "bypassPermissions"]
 type SandboxMode = Literal["auto_allow", "enabled", "off"]
 type PermissionEffect = Literal["allow", "ask", "deny"]
 type DecisionAction = Literal["allow", "ask", "deny"]

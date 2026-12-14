@@ -43,6 +43,10 @@ class ConversationManager:
     def total_usage(self) -> TokenUsage:
         return self._total_usage.model_copy()
 
+    @property
+    def has_pending_user_turn(self) -> bool:
+        return self._has_pending_user
+
     def validate_user_turn(self) -> None:
         if self._has_pending_user:
             raise ValueError("A user turn is already pending.")

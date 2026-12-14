@@ -237,7 +237,42 @@ class HookConfig(BaseModel):
     drain_timeout_seconds: float = Field(default=5.0, gt=0, allow_inf_nan=False)
 
 
+class SubAgentConfig(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    enabled: bool = True
+    allow_project_agents: bool = True
+    enable_verification_agent: bool = False
+    default_max_turns: int = Field(default=20, ge=1, le=100)
+    max_turns_limit: int = Field(default=50, ge=1, le=200)
+    max_depth: int = Field(default=2, ge=1, le=3)
+    max_background_tasks: int = Field(default=8, ge=1, le=64)
+    drain_timeout_seconds: float = Field(default=5.0, gt=0, allow_inf_nan=False)
+    hook_agent_max_iterations: int = Field(default=5, ge=1, le=15)
+    max_body_bytes: int = Field(default=65_536, ge=1024)
+    max_description_chars: int = Field(default=240, ge=32)
+    catalog_max_chars: int = Field(default=6_000, ge=500)
+    fast_model: str | None = None
+    model_aliases: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("fast_model")
+    @classmethod
+    def normalize_fast_model(cls, value: str | None) -> str | None:
+        return (value or "").strip() or None
+
+
+_SUBAGENT_ENV_FIELDS = {
+    "enabled": "TREEJCODE_SUBAGENTS_ENABLED",
+    "allow_project_agents": "TREEJCODE_ALLOW_PROJECT_AGENTS",
+    "enable_verification_agent": "TREEJCODE_ENABLE_VERIFICATION_AGENT",
+    "default_max_turns": "TREEJCODE_SUBAGENT_DEFAULT_MAX_TURNS",
+    "max_background_tasks": "TREEJCODE_SUBAGENT_MAX_BACKGROUND_TASKS",
+    "fast_model": "TREEJCODE_SUBAGENT_FAST_MODEL",
+}
+
+
 class AppConfig(BaseModel):
+    subagents: SubAgentConfig = Field(default_factory=SubAgentConfig)
     hooks: HookConfig = Field(default_factory=HookConfig)
     skills: SkillConfig = Field(default_factory=SkillConfig)
     session: SessionConfig = Field(default_factory=SessionConfig)
@@ -276,6 +311,13 @@ class AppConfig(BaseModel):
             field: settings[key] for field, key in _SECURITY_ENV_FIELDS.items() if key in settings
         }
         return cls(
+            subagents=SubAgentConfig.model_validate(
+                {
+                    field: settings[key]
+                    for field, key in _SUBAGENT_ENV_FIELDS.items()
+                    if key in settings
+                }
+            ),
             hooks=HookConfig.model_validate(
                 {field: settings[key] for field, key in _HOOK_ENV_FIELDS.items() if key in settings}
             ),

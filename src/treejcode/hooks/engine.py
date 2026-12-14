@@ -22,6 +22,7 @@ from .executors import (
 )
 from .loader import load_hooks
 from .models import (
+    AgentAction,
     CommandAction,
     HookContext,
     HookDefinition,
@@ -68,12 +69,14 @@ class HookEngine:
         self._http_lock = asyncio.Lock()
         self._http_client = http_client
         self._owns_http = http_client is None
+        self._http_owner: HookEngine | None = None
         self._callbacks = [on_execution] if on_execution else []
         self._hooks: tuple[HookDefinition, ...] = ()
         self._warnings: tuple[HookLoadWarning, ...] = ()
         self._once_lock = asyncio.Lock()
         self._once_state: _OnceState = {}
         self._background_tasks: set[asyncio.Task[HookExecutionResult]] = set()
+        self._agent_tasks: set[asyncio.Task[HookExecutionResult]] = set()
         self._load_lock = asyncio.Lock()
         self._initialized = False
 
@@ -113,6 +116,20 @@ class HookEngine:
         self._initialized = True
         return result
 
+    def fork_for_subagent(
+        self, *, allowed_events: frozenset[HookEvent] = frozenset({"pre_tool_use", "post_tool_use"})
+    ) -> "HookEngine":
+        child = HookEngine(self._cwd, self._security, self._config, http_client=self._http_client)
+        child._hooks = tuple(h for h in self._hooks if h.event in allowed_events)
+        child._initialized = True
+        child._agent = self._agent
+        child._callbacks = self._callbacks.copy()
+        child._owns_http = False
+        # A first HTTP hook may run in a child. Keep lazy creation and ownership
+        # on the root engine even when several child views start at once.
+        child._http_owner = self._http_owner or self
+        return child
+
     def reset_session_state(self) -> None:
         # In-flight tasks keep a reference to the previous session's reservations.
         self._once_state = {}
@@ -151,6 +168,8 @@ class HookEngine:
             if hook.is_async:
                 task = asyncio.create_task(self._execute(hook, ctx, state))
                 self._background_tasks.add(task)
+                if isinstance(hook.action, AgentAction):
+                    self._agent_tasks.add(task)
                 task.add_done_callback(self._finished)
                 results.append(HookExecutionResult(hook.id, event, hook.action.type, "scheduled"))
                 continue
@@ -162,10 +181,21 @@ class HookEngine:
 
     def _finished(self, task: asyncio.Task[HookExecutionResult]) -> None:
         self._background_tasks.discard(task)
+        self._agent_tasks.discard(task)
         if not task.cancelled() and (error := task.exception()):
             _log.error("Background hook failed", exc_info=error)
 
+    async def cancel_agent_tasks(self) -> None:
+        """Stop session-bound agent hooks before replacing their conversation."""
+        tasks = tuple(self._agent_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def _get_http_client(self) -> httpx.AsyncClient:
+        if self._http_owner is not None:
+            return await self._http_owner._get_http_client()
         async with self._http_lock:
             if self._http_client is None:
                 # TLS trust store discovery can read files synchronously.

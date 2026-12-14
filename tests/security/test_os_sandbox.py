@@ -44,6 +44,9 @@ async def test_bwrap_mounts_and_filter_fd(policy, available_bwrap, monkeypatch, 
     config.global_config_dir.mkdir()
     skills = config.global_config_dir / "skills"
     skills.mkdir()
+    agents = (ctx.cwd / ".treejcode/agents", config.global_config_dir / "agents")
+    for directory in agents:
+        directory.mkdir()
     extra = ctx.cwd.parent / "extra"
     extra.mkdir()
     config = config.model_copy(
@@ -75,7 +78,7 @@ async def test_bwrap_mounts_and_filter_fd(policy, available_bwrap, monkeypatch, 
         for root in (ctx.cwd, ctx.cwd.parent / "scratch", extra):
             assert contains("--bind", str(root), str(root))
         assert str(ctx.cwd.parent / "missing") not in argv
-        for path in (config_path, local, skills):
+        for path in (config_path, local, skills, *agents):
             assert contains("--ro-bind", str(path), str(path))
             assert argv.index("--bind") < argv.index(str(path))
         assert str(ctx.cwd / ".treejcode/permissions.json") not in argv

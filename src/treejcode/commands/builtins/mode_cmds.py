@@ -4,10 +4,10 @@ from treejcode.config import AgentMode
 from treejcode.security.models import SandboxMode
 
 _PERMISSION_USAGE = (
-    "/permission [list|mode <default|acceptEdits|plan|bypassPermissions>|allow <rule>]"
+    "/permission [list|mode <default|acceptEdits|plan|dontAsk|bypassPermissions>|allow <rule>]"
 )
 _SANDBOX_USAGE = "/sandbox [auto|on|off|status]"
-_MODES: tuple[AgentMode, ...] = ("default", "acceptEdits", "plan", "bypassPermissions")
+_MODES: tuple[AgentMode, ...] = ("default", "acceptEdits", "plan", "dontAsk", "bypassPermissions")
 
 
 async def plan_command(ctx: CommandContext) -> None:

@@ -50,6 +50,7 @@ async def status_command(ctx: CommandContext) -> None:
         f"Tools: {s.enabled_tools_count} enabled / {s.registered_tools_count} registered",
         f"Skills: {s.skills_count}",
         f"Hooks: {s.hooks_count}",
+        f"Agents: {s.agents_count} | Running: {s.running_subagents_count}",
     ]
     if s.mcp_servers:
         lines.append("MCP: " + ", ".join(f"{m.name} ({m.state})" for m in s.mcp_servers))

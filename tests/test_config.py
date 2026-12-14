@@ -291,3 +291,23 @@ def test_hooks_config(monkeypatch):
     monkeypatch.setenv("TREEJCODE_HOOK_DEFAULT_TIMEOUT", "inf")
     with pytest.raises(ValidationError):
         AppConfig.from_env()
+
+
+def test_subagent_env(monkeypatch):
+    from treejcode.config import AppConfig
+
+    for key, value in {
+        "SUBAGENTS_ENABLED": "false",
+        "ALLOW_PROJECT_AGENTS": "0",
+        "ENABLE_VERIFICATION_AGENT": "true",
+        "SUBAGENT_DEFAULT_MAX_TURNS": "7",
+        "SUBAGENT_MAX_BACKGROUND_TASKS": "3",
+        "SUBAGENT_FAST_MODEL": "  small  ",
+        "PERMISSION_MODE": "dontAsk",
+    }.items():
+        monkeypatch.setenv("TREEJCODE_" + key, value)
+    app = AppConfig.from_env()
+    cfg = app.subagents
+    assert app.agent.mode == "dontAsk"
+    assert not cfg.enabled and not cfg.allow_project_agents and cfg.enable_verification_agent
+    assert (cfg.default_max_turns, cfg.max_background_tasks, cfg.fast_model) == (7, 3, "small")
