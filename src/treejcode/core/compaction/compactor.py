@@ -115,8 +115,10 @@ class ContextCompactor:
         config: CompactionConfig,
         context_window_tokens: int,
         model_override: str | None = None,
+        pre_compact: Callable[[CompactionTrigger], Awaitable[None]] | None = None,
         attachment_providers: Sequence[PostCompactAttachmentProvider] | None = None,
     ) -> None:
+        self.pre_compact = pre_compact
         self.client = client
         self._model_override = model_override
         self.conversation = conversation
@@ -181,6 +183,14 @@ class ContextCompactor:
         | None = None,
     ) -> CompactionResult:
         cancellation.check()
+        if self.pre_compact:
+            try:
+                await cancellation.wait(self.pre_compact(trigger))
+            except RunCancelled:
+                raise
+            except Exception:
+                # Optional automation must not prevent context recovery.
+                pass
         messages = self.conversation.messages
         before = self.estimate(prompt)
         count = len(messages)

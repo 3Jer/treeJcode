@@ -3,7 +3,7 @@ import asyncio
 import pytest
 
 from treejcode import commands
-from treejcode.config import CompactionConfig
+from treejcode.config import CompactionConfig, SecurityConfig
 from treejcode.core import AgentLoop
 from treejcode.llm.base import ErrorEvent, MessageDoneEvent, TextDeltaEvent
 from treejcode.llm.fake import FakeLLMClient
@@ -17,7 +17,7 @@ def test_defaults_are_independent():
     second = commands.create_default_registry()
     first.unregister("help")
     assert not first.find("?") and second.find("?").name == "help"
-    assert len(second.list_commands(include_hidden=True)) == 11
+    assert len(second.list_commands(include_hidden=True)) == 12
     assert second.find("c").cancellable and second.find("skills").type == "local"
     assert second.find("review") is None
 
@@ -70,6 +70,7 @@ async def test_compaction_outcomes_and_focus(dispatch, ui, tmp_path):
         ConversationManager(),
         ToolRegistry(),
         ToolContext(tmp_path),
+        security_config=SecurityConfig(global_config_dir=tmp_path / "global"),
         compaction_config=CompactionConfig(keep_recent_tokens=512),
     )
     assert "无需压缩" in await dispatch("/compact", target=agent)

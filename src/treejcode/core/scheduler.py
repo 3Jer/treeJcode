@@ -69,9 +69,15 @@ async def execute_tool_batches(
             # would also expire while the child is waiting for a human decision.
             timeout = None if call.name == "LoadSkill" else config.tool_timeout_seconds
             try:
-                if timeout is None:
-                    return await work()
-                return await asyncio.wait_for(work(), timeout=timeout)
+                result = (
+                    await work() if timeout is None else await asyncio.wait_for(work(), timeout)
+                )
+                # Preserve completed side effects if a post-tool hook is interrupted.
+                # Normal completion replaces this with the budgeted result below.
+                results[call.id] = ToolResultBlock(
+                    tool_use_id=call.id, content=result.content, is_error=result.is_error
+                )
+                return result
             except TimeoutError:
                 if timeout is None:
                     raise

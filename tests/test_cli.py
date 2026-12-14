@@ -227,3 +227,23 @@ def test_session_cli(tmp_path, monkeypatch, capsys):
     assert launched[-1][0].text_content() == "second preview"
     assert cli.main(["--resume", "20200101-000000-abcd"]) == 2
     assert "not found" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("args,enabled", [([], True), (["--no-hooks"], False)])
+def test_cli_hooks(tmp_path, monkeypatch, args, enabled):
+    from treejcode import cli
+
+    monkeypatch.setenv("TREEJCODE_API_KEY", "fake")
+    root = tmp_path / ".treejcode"
+    root.mkdir()
+    (root / "config.yaml").write_text(
+        "hooks:\n  - event: startup\n    action: {type: command, command: touch launched}\n"
+    )
+    monkeypatch.setattr(cli, "create_llm_client", lambda config: FakeLLMClient())
+
+    def run(app):
+        asyncio.run(app.agent.emit_startup())
+
+    monkeypatch.setattr(cli.TreeJCodeApp, "run", run)
+    assert cli.main(["--no-session", *args]) == 0
+    assert (tmp_path / "launched").exists() is enabled

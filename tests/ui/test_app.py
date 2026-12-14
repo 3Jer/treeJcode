@@ -1100,3 +1100,60 @@ async def test_escape_cancels_review(tmp_path):
         await asyncio.wait_for(closed.wait(), 2)
         await pilot.pause()
         assert "[Cancelled]" in _transcript(pilot) and not agent.conversation.messages
+
+
+async def test_hooks_ui(tmp_path):
+    from treejcode.ui.app import TreeJCodeApp
+    from treejcode.ui.widgets import PermissionPromptView
+
+    root = tmp_path / ".treejcode"
+    root.mkdir()
+    path = root / "config.yaml"
+    path.write_text("""hooks:
+  - id: begin
+    event: startup
+    action: {type: command, command: touch mounted}
+  - id: end
+    event: shutdown
+    action: {type: command, command: touch closed}
+  - id: notify
+    event: turn_start
+    async: true
+    action: {type: agent, prompt: hi}
+  - id: gate
+    event: pre_tool_use
+    if: tool == writefile
+    reject: true
+    action: {type: prompt, message: 'blocked $FILE_PATH'}
+""")
+    client = FakeLLMClient(
+        [
+            [
+                ToolUseEvent(id="w", name="WriteFile", input={"path": "out", "content": "x"}),
+                MessageDoneEvent(stop_reason="tool_use"),
+            ],
+            [TextDeltaEvent(delta="done"), MessageDoneEvent()],
+        ]
+    )
+    from treejcode.tools import setup_default_tools
+
+    agent = _agent(
+        client, tmp_path, registry=setup_default_tools(ToolRegistry()), interactive_permissions=True
+    )
+    async with TreeJCodeApp(agent).run_test() as pilot:
+        assert (tmp_path / "mounted").exists()
+        await _send(pilot, "/hooks list")
+        assert "[reject]" in _transcript(pilot)
+        await _send(pilot, "/hooks show gate")
+        assert "blocked $FILE_PATH" in _transcript(pilot)
+        path.write_text(path.read_text().replace("blocked", "refused"))
+        await _send(pilot, "/hooks reload")
+        assert "重新加载 4" in _transcript(pilot)
+        await _send(pilot, "write")
+        await pilot.pause()
+        assert not pilot.app.query(PermissionPromptView)
+        assert "refused out" in _transcript(pilot)
+        assert "not configured" in _transcript(pilot)
+        assert "not configured" not in repr(agent.conversation.messages)
+        assert len(client.requests) == 2 and not (tmp_path / "out").exists()
+    assert (tmp_path / "closed").exists()

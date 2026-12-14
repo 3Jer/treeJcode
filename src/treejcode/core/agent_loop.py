@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from treejcode.config import AgentConfig, AgentMode, CompactionConfig, SkillConfig
+from treejcode.config import AgentConfig, AgentMode, CompactionConfig, HookConfig, SkillConfig
 from treejcode.core._cancellation import Cancellation, RunCancelled, join_tasks
 from treejcode.core.compaction import (
     CompactionResult,
@@ -33,6 +33,7 @@ from treejcode.core.events import (
     CompactionStrategy,
     CompactionTrigger,
     FinishReason,
+    HookExecutionEvent,
     LoopCompleteEvent,
     PermissionRequestEvent,
     SessionNoticeEvent,
@@ -58,6 +59,17 @@ from treejcode.core.scheduler import (
 )
 from treejcode.core.skill_execution import ForkSkillRunner, is_tool_allowed
 from treejcode.core.state import TurnDecision, classify_turn, is_max_tokens_stop
+from treejcode.hooks import (
+    AgentHookRunner,
+    HookContext,
+    HookDefinition,
+    HookEngine,
+    HookEvent,
+    HookExecutionResult,
+    HookLoadResult,
+    HookLoadWarning,
+)
+from treejcode.hooks.variables import extract_file_path
 from treejcode.llm.base import (
     ErrorEvent,
     LLMClient,
@@ -133,6 +145,7 @@ class AgentStatusSnapshot:
     session_persisted: bool
     session_path: Path | None
     skills_count: int = 0
+    hooks_count: int = 0
 
 
 class _ResponseError(RuntimeError):
@@ -205,6 +218,10 @@ class AgentLoop:
         skill_manager: SkillManager | None = None,
         skill_config: SkillConfig | None = None,
         enable_skills: bool = True,
+        hook_config: HookConfig | None = None,
+        hook_engine: HookEngine | None = None,
+        agent_hook_runner: AgentHookRunner | None = None,
+        enable_hooks: bool = True,
         model_override: str | None = None,
         static_allowed_tools: frozenset[str] | None = None,
         read_only_roots: Callable[[], Sequence[Path]] | Sequence[Path] = (),
@@ -216,7 +233,7 @@ class AgentLoop:
         self._memory = memory_coordinator
         self._initialized = False
         self._initializing = asyncio.Lock()
-        self._notices: list[SessionNoticeEvent] = []
+        self._notices: list[SessionNoticeEvent | HookExecutionEvent] = []
         self.set_background_event_listener(on_background_event)
         self._session_id = session_id or (
             active_session.session_id if active_session else uuid4().hex[:12]
@@ -229,6 +246,7 @@ class AgentLoop:
             conversation,
             cwd=tool_context.cwd,
             config=settings,
+            pre_compact=self._pre_compact if enable_hooks else None,
             context_window_tokens=context_window_tokens,
             attachment_providers=attachment_providers,
             model_override=model_override,
@@ -303,11 +321,82 @@ class AgentLoop:
                         manager, on_inline_loaded=self._activate_inline, run_fork=self._run_fork
                     )
                 )
+        self._startup_emitted = False
+        self._closed = False
+        self._hook_engine = None
+        self._hook_reminder_provider = None
+        if enable_hooks:
+            self._hook_engine = hook_engine or HookEngine(
+                self.cwd, self._security_config, hook_config, agent_runner=agent_hook_runner
+            )
+            self._hook_engine.add_execution_listener(self._on_hook_execution)
+            self._hook_reminder_provider = self._hook_engine.reminder_provider
+            self._prompt_pipeline = self._prompt_pipeline.with_provider(
+                self._hook_reminder_provider
+            )
         self._permissions: PermissionMiddleware | None = None
         self._approval_handler = approval_handler
         self._interactive_permissions = interactive_permissions
         self._pending_permissions: dict[str, asyncio.Future[ApprovalChoice]] = {}
         self._running = False
+
+    @property
+    def hook_engine(self) -> HookEngine | None:
+        return self._hook_engine
+
+    def list_hooks(self) -> tuple[HookDefinition, ...]:
+        return self._hook_engine.hooks if self._hook_engine else ()
+
+    def hook_warnings(self) -> tuple[HookLoadWarning, ...]:
+        return self._hook_engine.warnings if self._hook_engine else ()
+
+    async def reload_hooks(self) -> HookLoadResult:
+        with self._exclusive_operation():
+            if self._hook_engine is None:
+                return HookLoadResult((), ())
+            return await self._hook_engine.reload()
+
+    def _on_hook_execution(self, result: HookExecutionResult) -> None:
+        if result.status not in ("failed", "rejected", "skipped"):
+            return
+        notice = HookExecutionEvent(
+            hook_id=result.hook_id,
+            event=result.event,
+            action_type=result.action_type,
+            status=result.status,
+            message=result.reject_reason or result.error,
+        )
+        if self._listener:
+            self._listener(notice)
+        else:
+            self._notices.append(notice)
+
+    def _hook_context(self, event: HookEvent, **values: Any) -> HookContext:
+        return HookContext(event, self.cwd, self.session_id, self.mode, **values)
+
+    async def _fire(self, event: HookEvent, **values: Any) -> None:
+        if self._hook_engine:
+            await self._hook_engine.run_hooks(event, self._hook_context(event, **values))
+
+    async def emit_startup(self) -> None:
+        async with self._initializing:
+            if self._startup_emitted or not self._hook_engine:
+                return
+            await self._hook_engine.initialize()
+            self._startup_emitted = True
+            await self._fire("startup")
+
+    async def _pre_compact(self, trigger: CompactionTrigger) -> None:
+        if self._hook_engine:
+            await self._hook_engine.initialize()
+            await self._fire("compact", message=trigger)
+
+    async def _switch_hooks(self) -> None:
+        if self._hook_engine:
+            await self._hook_engine.initialize()
+            if self._initialized:
+                await self._fire("session_end")
+            self._hook_engine.reset_session_state()
 
     @property
     def skill_manager(self) -> SkillManager | None:
@@ -394,6 +483,7 @@ class AgentLoop:
             context_window_tokens=self.context_window_tokens,
             compaction_config=self._compactor.config,
             enable_skills=False,
+            enable_hooks=False,
             model_override=meta.model,
             static_allowed_tools=allowed,
             read_only_roots=self._read_only_roots,
@@ -556,6 +646,7 @@ class AgentLoop:
             context_window_tokens=self.context_window_tokens,
             compaction_circuit_open=self.compaction_circuit_open,
             skills_count=len(self.list_skills()),
+            hooks_count=len(self.list_hooks()),
             registered_tools_count=len(self._registry.list_tools(enabled_only=False)),
             enabled_tools_count=len(self._registry.list_tools()),
             mcp_servers=self._mcp_manager.statuses if self._mcp_manager else (),
@@ -604,6 +695,8 @@ class AgentLoop:
                 await self._skill_manager.initialize()
             if self._initialized:
                 return ()
+            if self._hook_engine:
+                await self._hook_engine.initialize()
             if self._session_manager:
                 await self._guard_io(
                     self._session_manager.cleanup_expired(keep_session_id=self._session_id)
@@ -661,6 +754,7 @@ class AgentLoop:
                         )
                     )
         self._initialized = True
+        await self._fire("session_start")
         events.extend(self._take_notices())
         return tuple(events)
 
@@ -690,6 +784,7 @@ class AgentLoop:
                     active = await self._session_manager.create_session(
                         provider=self.provider_name, model=self.model_name
                     )
+                await self._switch_hooks()
                 self._active_session = active
                 self._session_id = active.session_id if active else uuid4().hex[:12]
                 self._recovered_session = None
@@ -701,12 +796,14 @@ class AgentLoop:
                     self._memory.prompt_provider.clear_stale_session_notice()
                     await self._guard_io(self._memory.refresh_prompt_snapshot())
                 self._initialized = True
+                await self._fire("session_start")
                 return self.session_id
 
     async def resume_session(self, session_id: str) -> tuple[AgentEvent, ...]:
         with self._exclusive_operation():
             async with self._initializing:
                 active, recovered = await self._require_sessions().resume_session(session_id)
+                await self._switch_hooks()
                 self._active_session = active
                 self._session_id = active.session_id
                 self._recovered_session = recovered
@@ -736,7 +833,7 @@ class AgentLoop:
                 SessionNoticeEvent(level="warning", message=f"Session or memory I/O failed: {exc}")
             )
 
-    def _take_notices(self) -> list[SessionNoticeEvent]:
+    def _take_notices(self) -> list[SessionNoticeEvent | HookExecutionEvent]:
         notices, self._notices = self._notices, []
         return notices
 
@@ -860,8 +957,24 @@ class AgentLoop:
         return True
 
     async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         for pending in self._pending_permissions.values():
             pending.cancel()
+        try:
+            if self._hook_engine:
+                try:
+                    await self._hook_engine.initialize()
+                    if self._initialized:
+                        await self._fire("session_end")
+                    await self._fire("shutdown")
+                finally:
+                    await self._hook_engine.aclose()
+        finally:
+            await self._close_services()
+
+    async def _close_services(self) -> None:
         try:
             if self._memory:
                 await self._memory.aclose()
@@ -907,44 +1020,67 @@ class AgentLoop:
             final_text = ""
             try:
                 async with Cancellation(cancel_event) as cancellation:
+                    await cancellation.wait(self._fire("turn_start", message=user_message))
                     await cancellation.wait(self.init_sandbox())
                     await cancellation.wait(self.init_mcp())
                     for next_iteration in range(1, self._config.max_iterations + 1):
                         cancellation.check()
                         iteration = next_iteration
+                        await cancellation.wait(self._fire("pre_send", iteration=iteration))
                         prompt = await self._assemble_prompt(iteration, cancellation)
+                        provider = self._hook_reminder_provider
+                        sent = provider.pending_count if provider else 0
                         trigger = self._compactor.trigger_for(prompt)
-                        for attempt in range(2):
-                            if trigger:
-                                yield CompactionStartEvent(
-                                    trigger=trigger,
-                                    tokens_before=self._estimated_tokens,
-                                    context_window=self.context_window_tokens,
-                                    iteration=iteration,
-                                )
-                                result = await self._compact(prompt, trigger, cancellation)
-                                if result.status == "completed":
-                                    prompt = await self._assemble_prompt(iteration, cancellation)
-                                yield self._compaction_event(result, iteration)
-                            try:
-                                async with aclosing(
-                                    self._stream_turn(prompt, accumulator, iteration, cancellation)
-                                ) as stream:
-                                    async for event in stream:
-                                        yield event
-                                break
-                            except _ResponseError as exc:
-                                if (
-                                    attempt
-                                    or exc.error_code != "prompt_too_long"
-                                    or not self._compactor.config.enabled
-                                ):
-                                    raise
-                                accumulator = StreamTurnAccumulator()
-                                pending = accumulator
-                                trigger = "emergency"
+                        try:
+                            for attempt in range(2):
+                                if trigger:
+                                    yield CompactionStartEvent(
+                                        trigger=trigger,
+                                        tokens_before=self._estimated_tokens,
+                                        context_window=self.context_window_tokens,
+                                        iteration=iteration,
+                                    )
+                                    result = await self._compact(prompt, trigger, cancellation)
+                                    if result.status == "completed":
+                                        prompt = await self._assemble_prompt(
+                                            iteration, cancellation
+                                        )
+                                        sent = provider.pending_count if provider else 0
+                                    yield self._compaction_event(result, iteration)
+                                for notice in self._take_notices():
+                                    yield notice
+                                try:
+                                    async with aclosing(
+                                        self._stream_turn(
+                                            prompt, accumulator, iteration, cancellation
+                                        )
+                                    ) as stream:
+                                        async for event in stream:
+                                            yield event
+                                    break
+                                except _ResponseError as exc:
+                                    if (
+                                        attempt
+                                        or exc.error_code != "prompt_too_long"
+                                        or not self._compactor.config.enabled
+                                    ):
+                                        raise
+                                    accumulator = StreamTurnAccumulator()
+                                    pending = accumulator
+                                    trigger = "emergency"
 
-                        blocks = accumulator.blocks
+                            blocks = accumulator.blocks
+                            assistant_text = "".join(
+                                b.text for b in blocks if isinstance(b, TextBlock)
+                            )
+                            await cancellation.wait(
+                                self._fire(
+                                    "post_receive", iteration=iteration, message=assistant_text
+                                )
+                            )
+                        finally:
+                            if provider:
+                                provider.drain_pending_suffix(sent)
                         stop_reason = accumulator.stop_reason
                         has_calls = classify_turn(blocks, stop_reason) == TurnDecision.CONTINUE
                         iteration_limit = has_calls and iteration == self._config.max_iterations
@@ -1004,12 +1140,17 @@ class AgentLoop:
                                 iteration=iteration,
                                 results=results,
                                 authorize=partial(
-                                    self._process_tool, handler=handler, policy_error=policy_error
+                                    self._process_tool,
+                                    handler=handler,
+                                    policy_error=policy_error,
+                                    iteration=iteration,
                                 ),
                                 events=tool_queue,
                             )
                         ) as tool_events:
                             async for event in tool_events:
+                                for notice in self._take_notices():
+                                    yield notice
                                 yield event
                         ordered = await cancellation.wait(
                             enforce_turn_result_budget(
@@ -1027,6 +1168,9 @@ class AgentLoop:
                         results.clear()
                         accumulator = StreamTurnAccumulator()
                         pending = accumulator
+                    await cancellation.wait(
+                        self._fire("turn_end", iteration=iteration, message=final_text)
+                    )
             except RunCancelled:
                 await self._recover(pending, tool_uses, results, "[Cancelled]")
                 finish_reason = "cancelled"
@@ -1230,9 +1374,10 @@ class AgentLoop:
         *,
         handler: ApprovalHandler | None,
         policy_error: str | None,
+        iteration: int = 0,
     ) -> ToolResult:
         result = await self._authorize_tool(
-            call, execute, handler=handler, policy_error=policy_error
+            call, execute, handler=handler, policy_error=policy_error, iteration=iteration
         )
         config = self._compactor.config
         spill = await spill_single_result(
@@ -1251,6 +1396,7 @@ class AgentLoop:
         *,
         handler: ApprovalHandler | None,
         policy_error: str | None,
+        iteration: int = 0,
     ) -> ToolResult:
         if not self._tool_allowed(call.name):
             return ToolResult(
@@ -1258,6 +1404,22 @@ class AgentLoop:
             )
         if error := self._registry.validate_call(call.name, call.input):
             return error
+        hook_ctx = self._hook_context(
+            "pre_tool_use",
+            iteration=iteration,
+            tool_name=call.name,
+            tool_args=call.input,
+            file_path=extract_file_path(call.name, call.input),
+        )
+        if self._hook_engine:
+            rejection, _ = await self._hook_engine.run_pre_tool_hooks(hook_ctx)
+            if rejection:
+                return ToolResult(
+                    content=f"Tool '{call.name}' rejected by hook '{rejection.hook_id}': "
+                    f"{rejection.reason}",
+                    is_error=True,
+                    metadata={"rejected_by_hook": rejection.hook_id},
+                )
         if policy_error is not None:
             return ToolResult(content=f"Permission denied: {policy_error}", is_error=True)
         tool = self._registry.get(call.name)
@@ -1273,9 +1435,26 @@ class AgentLoop:
         async def approved(
             approved_tool: Tool, params: dict[str, Any], context: ToolContext
         ) -> ToolResult:
+            started = False
+
+            def mark_started() -> None:
+                nonlocal started
+                started = True
+
             result = await execute(
-                partial(self._execute_registered, approved_tool, params, context)
+                partial(self._execute_registered, approved_tool, params, context, mark_started)
             )
+            if not started:
+                return result
+            if self._hook_engine:
+                post = replace(
+                    hook_ctx,
+                    event="post_tool_use",
+                    tool_result=result.content,
+                    is_error=result.is_error,
+                    error=result.content if result.is_error else "",
+                )
+                await self._hook_engine.run_hooks("post_tool_use", post)
             if not result.is_error and approved_tool.name in ("ReadFile", "WriteFile", "EditFile"):
 
                 def record() -> None:
@@ -1300,11 +1479,15 @@ class AgentLoop:
         )
 
     async def _execute_registered(
-        self, tool: Tool, params: dict[str, Any], context: ToolContext
+        self,
+        tool: Tool,
+        params: dict[str, Any],
+        context: ToolContext,
+        on_execute: Callable[[], None],
     ) -> ToolResult:
         if tool.name == "Bash" and self._sandbox.requires_wrapper:
             context = replace(context, command_wrapper=self._sandbox)
-        return await self._registry.execute(tool.name, params, context)
+        return await self._registry.execute(tool.name, params, context, on_execute=on_execute)
 
     async def _recover_stream(
         self, accumulator: StreamTurnAccumulator, fallback: str, *, force: bool = False

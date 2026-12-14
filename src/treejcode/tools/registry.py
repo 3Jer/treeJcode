@@ -81,7 +81,15 @@ class ToolRegistry:
             return ToolResult(content=f"Invalid parameters for {name}: {error}", is_error=True)
         return None
 
-    async def execute(self, name: str, params: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    async def execute(
+        self,
+        name: str,
+        params: dict[str, Any],
+        ctx: ToolContext,
+        *,
+        on_execute: Callable[[], None] | None = None,
+    ) -> ToolResult:
+        """Notify the caller only when all middleware has passed control to the tool."""
         try:
             error = self.validate_call(name, params)
             if error is not None:
@@ -94,6 +102,8 @@ class ToolRegistry:
                 index: int, target: Tool, arguments: dict[str, Any], context: ToolContext
             ) -> ToolResult:
                 if index == len(middleware):
+                    if on_execute:
+                        on_execute()
                     return await target.execute(arguments, context)
                 return await middleware[index](
                     target, arguments, context, partial(invoke, index + 1)

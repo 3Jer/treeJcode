@@ -33,6 +33,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Continue a saved session (latest by default)",
     )
     modes.add_argument("--no-session", action="store_true", help="Disable session persistence")
+    parser.add_argument("--no-hooks", action="store_true", help="Disable lifecycle hooks")
     args = parser.parse_args(argv)
     try:
         app_config = AppConfig.from_env()
@@ -40,6 +41,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Invalid treeJcode configuration. {exc}", file=sys.stderr)
         return 2
 
+    if args.no_hooks:
+        app_config = app_config.model_copy(
+            update={"hooks": app_config.hooks.model_copy(update={"enabled": False})}
+        )
     config = app_config.llm
     cwd = Path.cwd()
     manager = SessionManager(cwd, app_config.security, app_config.session)
@@ -87,6 +92,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         config=app_config.agent,
         compaction_config=app_config.compaction,
         skill_config=app_config.skills,
+        hook_config=app_config.hooks,
         context_window_tokens=config.context_window_tokens,
         base_system_prompt=config.system_prompt,
         security_config=app_config.security,
