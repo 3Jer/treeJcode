@@ -603,6 +603,7 @@ async def test_mcp_startup_shows_dim_failure_and_keeps_healthy_tools(tmp_path, l
                 "LoadSkill",
                 "Agent",
                 "TaskOutput",
+                "TeamCreate",
                 "mcp__notes__lookup",
             ]
     finally:

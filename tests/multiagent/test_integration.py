@@ -106,7 +106,9 @@ async def test_fork_cache(tmp_path):
     child = next(
         r for r in client.requests if "<fork_boilerplate>" in r.messages[-1].text_content()
     )
-    assert child.system_prompt == parent.system_prompt and child.tools == parent.tools
+    assert child.system_prompt == parent.system_prompt and child.tools == tuple(
+        t for t in parent.tools if t["name"] != "TeamCreate"
+    )
     assert "Agent" in {t["name"] for t in child.tools}
     assert child.model == parent.model == "parent-model"
     assert (
@@ -257,6 +259,7 @@ async def test_other_loop_cannot_enable_delegation_in_disabled_loop(tmp_path):
         ToolContext(tmp_path),
         enable_skills=False,
         enable_subagents=False,
+        enable_teams=False,
         security_config=security,
     )
     other = AgentLoop(

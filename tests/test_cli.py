@@ -101,6 +101,7 @@ def test_main_wires_agent_config_and_default_tools(
             "LoadSkill",
             "Agent",
             "TaskOutput",
+            "TeamCreate",
         }
 
     monkeypatch.setattr(cli, "create_llm_client", create_client)

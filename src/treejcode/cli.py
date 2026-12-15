@@ -50,7 +50,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     config = app_config.llm
     cwd = Path.cwd()
     root = cwd
-    if app_config.worktree.enabled:
+    if app_config.worktree.enabled or app_config.team.enabled:
         try:
             anchor = asyncio.run(
                 resolve_repo_anchor(cwd, timeout=app_config.worktree.git_timeout_seconds)
@@ -107,6 +107,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         hook_config=app_config.hooks,
         subagent_config=app_config.subagents,
         worktree_config=app_config.worktree,
+        team_config=app_config.team,
+        anchor_root=root,
         context_window_tokens=config.context_window_tokens,
         base_system_prompt=config.system_prompt,
         security_config=app_config.security,
