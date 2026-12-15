@@ -1206,3 +1206,23 @@ async def test_agents_ui_preserves_input(tmp_path):
         await _send(pilot, "/agents tasks")
         await pilot.pause()
         assert record.task_id in _transcript(pilot).split("Assistant")[-1]
+
+
+async def test_worktree_command(git_repo):
+    from treejcode.ui.app import TreeJCodeApp
+    from treejcode.ui.widgets import StatusBar
+
+    root, _ = git_repo
+    client = FakeLLMClient()
+    agent = _agent(client, root)
+    async with TreeJCodeApp(agent).run_test() as pilot:
+        for cmd in ("/worktree create demo", "/wt enter demo", "/status"):
+            await _send(pilot, cmd)
+            await pilot.pause()
+        bar = pilot.app.query_one(StatusBar)
+        assert "WT: demo" in str(bar.render())
+        assert "Worktree: demo (worktree-demo)" in _transcript(pilot)
+        await _send(pilot, "/worktree exit remove")
+        await pilot.pause()
+        assert "WT: demo" not in str(bar.render())
+        assert agent.cwd == root and not client.requests

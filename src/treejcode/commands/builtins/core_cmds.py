@@ -52,6 +52,8 @@ async def status_command(ctx: CommandContext) -> None:
         f"Hooks: {s.hooks_count}",
         f"Agents: {s.agents_count} | Running: {s.running_subagents_count}",
     ]
+    if s.active_worktree_name:
+        lines.append(f"Worktree: {s.active_worktree_name} ({s.active_worktree_branch})")
     if s.mcp_servers:
         lines.append("MCP: " + ", ".join(f"{m.name} ({m.state})" for m in s.mcp_servers))
     lines.extend(
