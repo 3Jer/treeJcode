@@ -168,6 +168,7 @@ class SubAgentManager:
         fork_snapshot: ForkParentSnapshot | None = None,
         cancel_event: asyncio.Event | None = None,
     ) -> ToolResult:
+        base_commit = None
         try:
             definition = self.get_definition((params.get("subagent_type") or "").strip())
             isolation = params.get("isolation") or (definition.isolation if definition else None)
@@ -195,6 +196,7 @@ class SubAgentManager:
                     wt = await self._worktree_manager.create_ephemeral_worktree(base_ref="HEAD")
                 finally:
                     self._starting_background -= int(spec.background)
+                base_commit = wt.base_commit
                 notice = build_worktree_notice(parent_cwd or self._cwd, wt.path, wt.branch)
                 prompt = notice + "\n\n" + spec.prompt
                 spec = replace(
@@ -223,12 +225,15 @@ class SubAgentManager:
         self._records[spec.task_id] = record
         self._emit(record)
         if not spec.background:
-            await self._run(spec, record)
+            await self._run(spec, record, base_commit)
             return self._result(record)
-        task = asyncio.create_task(self._run(spec, record), name=spec.task_id)
+        task = asyncio.create_task(self._run(spec, record, base_commit), name=spec.task_id)
         record.task = task
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
+        if spec.worktree_name:
+            # Enter the child try/finally before exposing a cancellable task.
+            await asyncio.sleep(0)
         return ToolResult(
             content=f"Background {spec.agent_type} started. task_id: {spec.task_id}",
             metadata={"task_id": spec.task_id, "background": True, "agent_type": spec.agent_type},
@@ -251,7 +256,9 @@ class SubAgentManager:
         except Exception:
             logging.getLogger(__name__).exception("Subagent event listener failed")
 
-    async def _run(self, spec: SubAgentSpawnSpec, r: SubAgentRunRecord) -> SubAgentOutcome:
+    async def _run(
+        self, spec: SubAgentSpawnSpec, r: SubAgentRunRecord, base_commit: str | None
+    ) -> SubAgentOutcome:
         cancelled = None
         cleanup = None
         try:
@@ -272,7 +279,9 @@ class SubAgentManager:
             )
         finally:
             if spec.worktree_name and self._worktree_manager:
-                task = asyncio.create_task(self._worktree_manager.auto_cleanup(spec.worktree_name))
+                task = asyncio.create_task(
+                    self._worktree_manager.auto_cleanup(spec.worktree_name, base_commit=base_commit)
+                )
                 while not task.done():
                     try:
                         await asyncio.shield(task)
@@ -280,9 +289,13 @@ class SubAgentManager:
                         cancelled = exc
                 cleanup = task.result()
         if cleanup and cleanup.kept:
-            path = str(cleanup.path or spec.worktree_path)
+            path = str(cleanup.path) if cleanup.path else None
             branch = cleanup.branch or spec.worktree_branch
-            note = f"\n\n[Worktree retained at {path} (branch: {branch})]"
+            note = (
+                f"\n\n[Worktree retained at {path} (branch: {branch})]"
+                if path
+                else f"\n\n[Branch retained: {branch}. {cleanup.reason}]"
+            )
             outcome = replace(
                 outcome,
                 final_text=outcome.final_text + note,
@@ -324,7 +337,7 @@ class SubAgentManager:
     def _result(self, r: SubAgentRunRecord, *, include_status: bool = False) -> ToolResult:
         text = r.error or r.final_text or r.status
         worktree = {}
-        if r.worktree_path:
+        if r.worktree_branch:
             worktree = {"worktree_path": r.worktree_path, "worktree_branch": r.worktree_branch}
             if r.error:
                 text += r.final_text

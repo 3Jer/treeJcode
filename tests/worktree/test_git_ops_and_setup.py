@@ -130,3 +130,23 @@ async def test_setup(git_repo):
         assert await git(path, "config", "--worktree", "--get", "core.hooksPath") == str(hooks)
     assert await git(root, "config", "--local", "--get", "core.hooksPath") == "other"
     assert (root / ".git/info/exclude").read_text().splitlines().count(".treejcode/worktrees/") == 1
+
+
+async def test_copy_caps_and_escaping_links(git_repo):
+    from treejcode.config import SecurityConfig, WorktreeConfig
+    from treejcode.worktree import WorktreeManager
+
+    root, _ = git_repo
+    for name in ("huge", "valid", "third"):
+        (root / name).write_bytes(b"x" * (1025 if name == "huge" else 1024))
+    (root / ".gitignore").write_text("huge\nvalid\nthird\n")
+    (root / "TREEJCODE.local.md").symlink_to(root.parent / "secret")
+    (root.parent / "secret").write_text("private")
+    (root / "vendor").symlink_to(root.parent)
+    cfg = WorktreeConfig(
+        copy_ignored_files=("huge", "valid", "third"), max_copy_files=1, max_copy_file_bytes=1024
+    )
+    wt = await WorktreeManager(root, SecurityConfig(), cfg).create_worktree("caps")
+    assert (wt.path / "third").stat().st_size == 1024
+    for name in ("huge", "valid", "TREEJCODE.local.md", "vendor"):
+        assert not (wt.path / name).exists()

@@ -44,13 +44,15 @@ async def save_worktree_session(
     def save() -> None:
         path = _path(repo_root, security_config)
         path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w") as out:
-            temp = Path(out.name)
+        temp = None
         try:
-            temp.write_text(json.dumps(asdict(session) if session else None))
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w") as out:
+                temp = Path(out.name)
+                json.dump(asdict(session) if session else None, out)
             os.replace(temp, path)
         finally:
-            temp.unlink(missing_ok=True)
+            if temp:
+                temp.unlink(missing_ok=True)
 
     try:
         await finish_io(save)

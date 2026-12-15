@@ -69,9 +69,13 @@ def _local_setup(anchor: RepoAnchor, path: Path, project: str, config: WorktreeC
         raise WorktreeError("Unsafe Git exclude file")
     line = f"{project}/{config.worktree_dir_name}/"
     contents = exclude.read_text() if exclude.exists() else ""
-    if line not in contents.splitlines():
+    existing = set(contents.splitlines())
+    missing = [p for p in (line, f"{project}/worktree_session.json") if p not in existing]
+    if missing:
         with exclude.open("a") as stream:
-            stream.write(("\n" if contents and not contents.endswith("\n") else "") + line + "\n")
+            if contents and not contents.endswith("\n"):
+                stream.write("\n")
+            stream.writelines(p + "\n" for p in missing)
     patterns = list(config.copy_ignored_files)
     include = root / ".worktreeinclude"
     if is_private_file(include):

@@ -17,11 +17,10 @@ def format_task_notification(notification: TaskNotification) -> str:
         ("description", notification.description),
         ("summary", (notification.error or notification.summary)[:1000]),
     )
-    if notification.worktree_path and notification.worktree_branch:
-        fields += (
-            ("worktree-path", notification.worktree_path),
-            ("worktree-branch", notification.worktree_branch),
-        )
+    if notification.worktree_path:
+        fields += (("worktree-path", notification.worktree_path),)
+    if notification.worktree_branch:
+        fields += (("worktree-branch", notification.worktree_branch),)
     lines = [f"<{tag}>{escape(value)}</{tag}>" for tag, value in fields]
     return "\n".join(["<task-notification>", *lines, "</task-notification>"])
 
