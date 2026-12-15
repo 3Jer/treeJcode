@@ -52,6 +52,18 @@ _PACKAGE = Path(__file__).resolve().parents[2] / "src" / "treejcode"
             "multiagent",
             {"treejcode.ui", "textual", "treejcode.llm", "ui", "llm", "treejcode.core.agent_loop"},
         ),
+        (
+            "multiagent/team",
+            {
+                "treejcode.ui",
+                "textual",
+                "treejcode.llm",
+                "treejcode.core.agent_loop",
+                "core.agent_loop",
+                "ui",
+                "llm",
+            },
+        ),
         ("memory", {"treejcode.ui", "textual", "ui"}),
         (
             "session",

@@ -308,7 +308,39 @@ _WORKTREE_ENV_FIELDS = {
 }
 
 
+class TeamConfig(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    enabled: bool = True
+    teams_dir_name: str = "teams"
+    max_teammates: int = Field(default=4, ge=1, le=16)
+    max_tasks: int = Field(default=50, ge=1, le=500)
+    max_wakes_per_teammate: int = Field(default=12, ge=1, le=100)
+    default_max_turns_per_wake: int = Field(default=15, ge=1, le=100)
+    max_turns_per_wake_limit: int = Field(default=40, ge=1, le=200)
+    max_message_chars: int = Field(default=16_000, ge=256, le=100_000)
+    default_wait_timeout_seconds: float = Field(default=60.0, gt=0, le=300.0, allow_inf_nan=False)
+    drain_timeout_seconds: float = Field(default=5.0, gt=0, allow_inf_nan=False)
+
+    @field_validator("teams_dir_name")
+    @classmethod
+    def normalize_dir_name(cls, value: str) -> str:
+        name = value.strip()
+        if not name or "/" in name or "\\" in name or name in (".", ".."):
+            raise ValueError("teams_dir_name must be a single safe directory name")
+        return name
+
+
+_TEAM_ENV_FIELDS = {
+    "enabled": "TREEJCODE_TEAM_ENABLED",
+    "max_teammates": "TREEJCODE_TEAM_MAX_TEAMMATES",
+    "max_wakes_per_teammate": "TREEJCODE_TEAM_MAX_WAKES",
+    "default_max_turns_per_wake": "TREEJCODE_TEAM_DEFAULT_MAX_TURNS",
+}
+
+
 class AppConfig(BaseModel):
+    team: TeamConfig = Field(default_factory=TeamConfig)
     worktree: WorktreeConfig = Field(default_factory=WorktreeConfig)
     subagents: SubAgentConfig = Field(default_factory=SubAgentConfig)
     hooks: HookConfig = Field(default_factory=HookConfig)
@@ -349,6 +381,9 @@ class AppConfig(BaseModel):
             field: settings[key] for field, key in _SECURITY_ENV_FIELDS.items() if key in settings
         }
         return cls(
+            team=TeamConfig.model_validate(
+                {field: settings[key] for field, key in _TEAM_ENV_FIELDS.items() if key in settings}
+            ),
             worktree=WorktreeConfig.model_validate(
                 {
                     field: settings[key]

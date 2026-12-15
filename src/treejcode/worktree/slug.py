@@ -4,7 +4,11 @@ from uuid import uuid4
 from .models import WorktreeError
 
 _SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-EPHEMERAL_SLUG_PATTERNS = (re.compile(r"agent-[0-9a-f]{6,}"), re.compile(r"wf_[0-9a-f-]+"))
+EPHEMERAL_SLUG_PATTERNS = (
+    re.compile(r"team\+[A-Za-z0-9._-]+\+[A-Za-z0-9._-]+-[0-9a-f]{4}"),
+    re.compile(r"agent-[0-9a-f]{6,}"),
+    re.compile(r"wf_[0-9a-f-]+"),
+)
 
 
 def validate_slug(name: str) -> str:
@@ -34,3 +38,7 @@ def is_ephemeral_slug(flat_slug: str) -> bool:
 
 def generate_agent_slug() -> str:
     return f"agent-{uuid4().hex[:6]}"
+
+
+def generate_team_slug(team_name: str, member_name: str) -> str:
+    return validate_slug(f"team/{team_name}/{member_name}-{uuid4().hex[:4]}")
