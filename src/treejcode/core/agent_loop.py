@@ -18,6 +18,7 @@ from treejcode.config import (
     HookConfig,
     SkillConfig,
     SubAgentConfig,
+    TeamConfig,
     WorktreeConfig,
 )
 from treejcode.core._cancellation import Cancellation, RunCancelled, join_tasks
@@ -46,6 +47,7 @@ from treejcode.core.events import (
     PermissionRequestEvent,
     SessionNoticeEvent,
     SubAgentEvent,
+    TeamEvent,
     TextDeltaAgentEvent,
     ThinkingDeltaAgentEvent,
     TurnCompleteEvent,
@@ -142,6 +144,15 @@ if TYPE_CHECKING:
     from treejcode.memory.store import ExtractionResult, MemoryEntry
     from treejcode.multiagent.manager import SubAgentManager
     from treejcode.multiagent.models import QuerySource, SubAgentOutcome, SubAgentSpawnSpec
+    from treejcode.multiagent.runner import PersistentAgentSession
+    from treejcode.multiagent.team import (
+        TeamInfo,
+        TeamManager,
+        TeammateInfo,
+        TeammateSpawnSpec,
+        TeamTask,
+    )
+    from treejcode.multiagent.team.provider import LeadTeamReminderProvider
 
 type _StreamItem = StreamEvent | Exception | asyncio.CancelledError | None
 
@@ -172,6 +183,11 @@ class AgentStatusSnapshot:
     active_worktree_name: str | None = None
     active_worktree_branch: str | None = None
     worktrees_count: int = 0
+    active_team_name: str | None = None
+    team_working_count: int = 0
+    team_idle_count: int = 0
+    team_tasks_done: int = 0
+    team_tasks_total: int = 0
 
 
 class _ResponseError(RuntimeError):
@@ -251,6 +267,10 @@ class AgentLoop:
         subagent_config: SubAgentConfig | None = None,
         subagent_manager: SubAgentManager | None = None,
         enable_subagents: bool = True,
+        enable_teams: bool = True,
+        team_config: TeamConfig | None = None,
+        team_manager: TeamManager | None = None,
+        anchor_root: Path | None = None,
         worktree_config: WorktreeConfig | None = None,
         worktree_manager: WorktreeManager | None = None,
         enable_worktree: bool = True,
@@ -263,11 +283,14 @@ class AgentLoop:
         read_only_roots: Callable[[], Sequence[Path]] | Sequence[Path] = (),
         on_background_event: Callable[[AgentEvent], None] | None = None,
     ) -> None:
+        from treejcode.multiagent.filters import TEAM_ONLY_TOOLS
         from treejcode.multiagent.manager import SubAgentManager
         from treejcode.multiagent.runner import SubAgentHookRunner
+        from treejcode.multiagent.team import TeamManager, team_tools
         from treejcode.multiagent.tool import AgentTool, TaskOutputTool
 
         self._query_source = query_source
+        self._excluded_team_tools = TEAM_ONLY_TOOLS
         self._subagent_depth = subagent_depth
         self._subagent_config = subagent_config or SubAgentConfig()
         self._verbatim_system_prompt = verbatim_system_prompt
@@ -279,7 +302,9 @@ class AgentLoop:
         self._memory = memory_coordinator
         self._initialized = False
         self._initializing = asyncio.Lock()
-        self._notices: list[SessionNoticeEvent | HookExecutionEvent | SubAgentEvent] = []
+        self._notices: list[
+            SessionNoticeEvent | HookExecutionEvent | SubAgentEvent | TeamEvent
+        ] = []
         self.set_background_event_listener(on_background_event)
         self._session_id = session_id or (
             active_session.session_id if active_session else uuid4().hex[:12]
@@ -307,6 +332,7 @@ class AgentLoop:
             tool.name
             for tool in registry.list_tools(enabled_only=False)
             if isinstance(tool, (LoadSkillTool, AgentTool, TaskOutputTool))
+            or tool.name in TEAM_ONLY_TOOLS
         }
         if stale:
             registry = registry.scoped(lambda name: name not in stale)
@@ -403,6 +429,27 @@ class AgentLoop:
             if query_source == "main":
                 self._subagent_provider = self._subagent_manager.reminder_provider
                 self._prompt_pipeline = self._prompt_pipeline.with_provider(self._subagent_provider)
+        self._team_manager: TeamManager | None = None
+        self._team_provider: LeadTeamReminderProvider | None = None
+        team_config = team_config or TeamConfig()
+        if query_source == "main" and enable_teams and team_config.enabled:
+            team = team_manager or TeamManager(
+                anchor_root or (session_manager.cwd if session_manager else self.cwd),
+                self._security_config,
+                team_config,
+                self,
+                subagent_manager=self._subagent_manager,
+                worktree_manager=self._worktree_manager,
+            )
+            team.on_active_changed = self._sync_team_tools
+            team.on_event = self._on_team_event
+            team.on_usage = conversation.record_usage
+            self._team_manager = team
+            self._excluded_team_tools = frozenset()
+            for tool in team_tools(team, "lead", self._delegation_context):
+                registry.register(tool, enabled=tool.name == "TeamCreate" or team.info is not None)
+            self._team_provider = team.lead_reminder_provider
+            self._prompt_pipeline = self._prompt_pipeline.with_provider(self._team_provider)
         self._startup_emitted = False
         self._closed = False
         self._hook_engine = None
@@ -429,6 +476,93 @@ class AgentLoop:
     @property
     def subagent_manager(self) -> SubAgentManager | None:
         return self._subagent_manager
+
+    @property
+    def team_manager(self) -> TeamManager | None:
+        return self._team_manager
+
+    def _sync_team_tools(self, active: bool) -> None:
+        from treejcode.multiagent.filters import TEAM_ONLY_TOOLS
+
+        toggle = self._registry.enable if active else self._registry.disable
+        for name in TEAM_ONLY_TOOLS - {"TeamCreate"}:
+            toggle(name)
+
+    def _on_team_event(self, event: TeamEvent) -> None:
+        if self._listener and not self._running:
+            self._listener(event)
+        else:
+            self._notices.append(event)
+
+    def _require_team_manager(self) -> TeamManager:
+        if not self._team_manager:
+            raise RuntimeError("Teams are disabled.")
+        return self._team_manager
+
+    def get_team_status(self) -> tuple[TeamInfo, tuple[TeammateInfo, ...], tuple[int, int]]:
+        manager = self._require_team_manager()
+        return manager.require_team(), manager.members, manager.board.counts()
+
+    def list_team_tasks(self) -> tuple[tuple[TeamTask, bool], ...]:
+        manager = self._require_team_manager()
+        manager.require_team()
+        return tuple((t, manager.board.is_ready(t)) for t in manager.board.list_tasks())
+
+    async def stop_teammate(self, name: str) -> str:
+        return await self._require_team_manager().stop(name)
+
+    async def disband_team(self, force: bool = False) -> str:
+        return await self._require_team_manager().delete_team(force)
+
+    def create_teammate_session(self, spec: TeammateSpawnSpec) -> PersistentAgentSession:
+        from treejcode.multiagent.runner import PersistentLoopSession
+        from treejcode.multiagent.team.provider import TeammateReminderProvider
+
+        allowed = spec.allowed_tool_names
+        registry = self._registry.scoped(lambda n: allowed is None or n in allowed)
+        hooks = (
+            self._hook_engine.fork_for_subagent()
+            if spec.enable_hooks and self._hook_engine
+            else None
+        )
+        child = AgentLoop(
+            self._client,
+            ConversationManager(),
+            registry,
+            replace(self._tool_context, cwd=spec.cwd),
+            query_source="teammate",
+            enable_subagents=False,
+            enable_teams=False,
+            enable_skills=False,
+            enable_worktree=False,
+            interactive_permissions=False,
+            approval_handler=None,
+            enable_hooks=hooks is not None,
+            hook_engine=hooks,
+            config=self._config.model_copy(
+                update={"mode": spec.permission_mode, "max_iterations": spec.max_turns_per_wake}
+            ),
+            security_config=self._security_config,
+            sandbox=self._sandbox,
+            environment=self._environment if spec.cwd == self.cwd else None,
+            os_name=self._os_name,
+            context_window_tokens=self.context_window_tokens,
+            compaction_config=self._compactor.config,
+            base_system_prompt=spec.system_prompt,
+            model_override=spec.model_override or self._model_override,
+            reminder_providers=[spec.reminder_provider],
+            read_only_roots=(*self._resolve_read_only_roots(), *spec.worktree_read_only_roots)
+            if spec.cwd != self.cwd
+            else self._effective_read_only_roots(),
+        )
+        if isinstance(spec.reminder_provider, TeammateReminderProvider):
+            child._team_provider = spec.reminder_provider
+        child._excluded_team_tools = child._excluded_team_tools.difference(
+            t.name for t in spec.extra_tools
+        )
+        for tool in spec.extra_tools:
+            child._registry.register(tool)
+        return PersistentLoopSession(child, spec)
 
     def _on_subagent_event(self, event: SubAgentEvent) -> None:
         if self._listener:
@@ -574,7 +708,13 @@ class AgentLoop:
             await self._hook_engine.initialize()
             await self._fire("compact", message=trigger)
 
+    async def _close_team(self) -> None:
+        if self._team_manager:
+            await self._team_manager.aclose()
+            self._notices = [n for n in self._notices if not isinstance(n, TeamEvent)]
+
     async def _end_session(self) -> None:
+        await self._close_team()
         if self._subagent_manager:
             await self._subagent_manager.cancel_all()
             self._notices = [n for n in self._notices if not isinstance(n, SubAgentEvent)]
@@ -625,6 +765,8 @@ class AgentLoop:
             return await self.init_skills(registry), self.skill_warnings()
 
     def _tool_allowed(self, name: str) -> bool:
+        if name in self._excluded_team_tools:
+            return False
         if name in ("Agent", "TaskOutput") and self._subagent_manager is None:
             return False
         if name == "LoadSkill" and self._skill_manager is None:
@@ -675,6 +817,7 @@ class AgentLoop:
             compaction_config=self._compactor.config,
             enable_skills=False,
             enable_subagents=False,
+            enable_teams=False,
             enable_hooks=False,
             model_override=meta.model,
             static_allowed_tools=allowed,
@@ -927,7 +1070,14 @@ class AgentLoop:
             with suppress(OSError):
                 memory_count = len(await self.list_memories())
         current = self.active_worktree_session
+        team = self._team_manager
+        done, total = team.board.counts() if team else (0, 0)
         return AgentStatusSnapshot(
+            active_team_name=team.info.name if team and team.info else None,
+            team_working_count=team.working_count if team else 0,
+            team_idle_count=len(team.members) - team.working_count if team else 0,
+            team_tasks_done=done,
+            team_tasks_total=total,
             active_worktree_name=current.worktree_name if current else None,
             active_worktree_branch=current.worktree_branch if current else None,
             worktrees_count=self._worktree_manager.count if self._worktree_manager else 0,
@@ -1147,7 +1297,9 @@ class AgentLoop:
                 SessionNoticeEvent(level="warning", message=f"Session or memory I/O failed: {exc}")
             )
 
-    def _take_notices(self) -> list[SessionNoticeEvent | HookExecutionEvent | SubAgentEvent]:
+    def _take_notices(
+        self,
+    ) -> list[SessionNoticeEvent | HookExecutionEvent | SubAgentEvent | TeamEvent]:
         notices, self._notices = self._notices, []
         return notices
 
@@ -1255,7 +1407,11 @@ class AgentLoop:
         return await self._mcp_manager.initialize(self._registry)
 
     async def set_sandbox_mode(self, mode: SandboxMode) -> SandboxStatus:
-        if self._running or (self._subagent_manager and self._subagent_manager.running_count):
+        if (
+            self._running
+            or (self._subagent_manager and self._subagent_manager.running_count)
+            or (self._team_manager and self._team_manager.working_count)
+        ):
             raise RuntimeError("Cannot change sandbox mode while AgentLoop is running.")
         return await self._sandbox.set_mode(mode)
 
@@ -1278,6 +1434,7 @@ class AgentLoop:
             self._stale_cleanup_task.cancel()
             await join_tasks(self._stale_cleanup_task)
         try:
+            await self._close_team()
             if self._subagent_manager:
                 await self._subagent_manager.aclose()
         finally:
@@ -1439,6 +1596,8 @@ class AgentLoop:
                                 raise ValueError("The response contains duplicate tool call IDs.")
                             assistant = await self._commit_assistant(blocks, accumulator.usage)
 
+                        if self._team_provider:
+                            self._team_provider.acknowledge_injected()
                         self._compactor.token_tracker.record_api_usage(
                             accumulator.usage, len(prompt.messages)
                         )
@@ -1466,11 +1625,16 @@ class AgentLoop:
                             break
 
                         if self._subagent_manager:
+                            from treejcode.multiagent.filters import TEAM_ONLY_TOOLS
                             from treejcode.multiagent.models import ForkParentSnapshot
 
                             self._turn_fork_snapshot = ForkParentSnapshot(
                                 prompt.system_prompt,
-                                prompt.tools or (),
+                                tuple(
+                                    t
+                                    for t in prompt.tools or ()
+                                    if t["name"] not in TEAM_ONLY_TOOLS
+                                ),
                                 (*prompt.messages, assistant),
                             )
                         batches = partition_tool_calls(tool_uses, self._registry)

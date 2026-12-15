@@ -41,19 +41,16 @@ class ChildAgentRunner(Protocol):
 async def run_child_loop_to_completion(
     child: Any, spec: SubAgentSpawnSpec, *, cancel_event: asyncio.Event | None = None
 ) -> SubAgentOutcome:
-    error = "Child loop ended without a completion event."
-    terminal = None
     try:
-        async with aclosing(
-            child.run(
-                spec.prompt, cancel_event=cancel_event, use_pending_turn=spec.context_mode == "fork"
-            )
-        ) as events:
-            async for event in events:
-                if isinstance(event, AgentErrorEvent):
-                    error = event.message
-                elif isinstance(event, LoopCompleteEvent):
-                    terminal = event
+        return await _run_turn(
+            child,
+            spec.prompt,
+            spec.task_id,
+            spec.agent_type,
+            spec.description,
+            cancel_event,
+            spec.context_mode == "fork",
+        )
     finally:
         try:
             if manager := getattr(child, "subagent_manager", None):
@@ -61,6 +58,56 @@ async def run_child_loop_to_completion(
         finally:
             if hooks := getattr(child, "hook_engine", None):
                 await hooks.aclose()
+
+
+class PersistentLoopSession:
+    """Borrow the parent's client and retain the child conversation until stop."""
+
+    def __init__(self, child: Any, spec: TeammateSpawnSpec) -> None:
+        self._child = child
+        self._spec = spec
+
+    @property
+    def total_usage(self) -> TokenUsage:
+        return self._child.conversation.total_usage
+
+    async def run_turn(
+        self, prompt: str, *, cancel_event: asyncio.Event | None = None
+    ) -> SubAgentOutcome:
+        return await _run_turn(
+            self._child,
+            prompt,
+            self._spec.member_name,
+            self._spec.agent_type,
+            self._spec.team_name,
+            cancel_event,
+            False,
+        )
+
+    async def aclose(self) -> None:
+        if hooks := self._child.hook_engine:
+            await hooks.aclose()
+
+
+async def _run_turn(
+    child: Any,
+    prompt: str,
+    task_id: str,
+    agent_type: str,
+    description: str,
+    cancel_event: asyncio.Event | None,
+    fork: bool,
+) -> SubAgentOutcome:
+    error = "Child loop ended without a completion event."
+    terminal = None
+    async with aclosing(
+        child.run(prompt, cancel_event=cancel_event, use_pending_turn=fork)
+    ) as events:
+        async for event in events:
+            if isinstance(event, AgentErrorEvent):
+                error = event.message
+            elif isinstance(event, LoopCompleteEvent):
+                terminal = event
     if terminal is None:
         raise RuntimeError(error)
     reason = terminal.finish_reason
@@ -73,9 +120,9 @@ async def run_child_loop_to_completion(
         status = "completed"
         text = text or "[Subagent completed with no text output]"
     return SubAgentOutcome(
-        spec.task_id,
-        spec.agent_type,
-        spec.description,
+        task_id,
+        agent_type,
+        description,
         status,
         text,
         reason,

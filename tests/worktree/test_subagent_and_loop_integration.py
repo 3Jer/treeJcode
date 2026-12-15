@@ -182,7 +182,7 @@ async def test_worktree_fork(git_repo):
         return answer("ok")
 
     client = RoutedFake(route)
-    loop = make_loop(root, client, mode="acceptEdits", model_override="same")
+    loop = make_loop(root, client, mode="acceptEdits", model_override="same", enable_teams=False)
     await collect(loop)
     manager = loop.subagent_manager
     (record,) = manager.list_records()
