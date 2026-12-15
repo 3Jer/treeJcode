@@ -1,14 +1,18 @@
 """Serialize checkout mutations and retain data whenever its safety is uncertain."""
 
 import asyncio
+import os
+import re
 import time
 from dataclasses import replace
 from pathlib import Path
 
-from treejcode._disk import check_directory, finish_io
+from treejcode._disk import check_directory, finish_io, is_private_file
 from treejcode.config import SecurityConfig, WorktreeConfig
 
 from .git_ops import (
+    BranchRemovalError,
+    _run_git,
     create_git_worktree,
     git_directories,
     inspect_worktree_changes,
@@ -29,6 +33,18 @@ from .models import (
 from .session_store import load_worktree_session, save_worktree_session
 from .setup import dependency_targets, perform_post_creation_setup
 from .slug import branch_name_for_slug, flatten_slug, generate_agent_slug, is_ephemeral_slug
+
+
+def _ephemeral_marker(anchor: RepoAnchor, path: Path) -> Path:
+    dirs = git_directories(path)
+    if not dirs or dirs[1] != anchor.git_common_dir or dirs[0].parent != dirs[1] / "worktrees":
+        raise WorktreeError(f"Invalid worktree metadata: {path}")
+    return dirs[0] / "treejcode-ephemeral"
+
+
+def _mark_ephemeral(anchor: RepoAnchor, path: Path, commit: str) -> None:
+    with _ephemeral_marker(anchor, path).open("x") as marker:
+        marker.write(commit)
 
 
 class WorktreeManager:
@@ -80,9 +96,7 @@ class WorktreeManager:
             / self.config.worktree_dir_name
         )
 
-    def _discover(
-        self, anchor: RepoAnchor, name: str, *, new: bool = False, ephemeral: bool = False
-    ) -> Worktree | None:
+    def _discover(self, anchor: RepoAnchor, name: str, *, new: bool = False) -> Worktree | None:
         flat = flatten_slug(name)
         path = self._directory(anchor) / flat
         check_directory(anchor.repo_root, path)
@@ -93,13 +107,16 @@ class WorktreeManager:
         if not info or info[0] != branch:
             raise WorktreeError(f"Invalid worktree or unexpected branch at {path}")
         previous = None if new else self._active.get(name)
+        # Only a positive creation record authorizes automatic removal. A name
+        # alone cannot distinguish an ephemeral checkout from one created by hand.
+        creation_base = None
         if is_ephemeral_slug(flat):
-            # Persist ambiguous manual names outside the working tree, next to HEAD.
-            directory, _ = git_directories(path)
-            marker = directory / "treejcode-manual"
-            if new and not ephemeral:
-                marker.touch(exist_ok=False)
-            ephemeral = not marker.exists()
+            marker = _ephemeral_marker(anchor, path)
+            if is_private_file(marker) and marker.stat().st_size in (40, 64):
+                value = marker.read_text()
+                if re.fullmatch("[a-f0-9]+", value):
+                    creation_base = value
+        ephemeral = bool(creation_base)
         targets = dependency_targets(anchor.repo_root, path, self.config)
         return Worktree(
             name,
@@ -107,14 +124,14 @@ class WorktreeManager:
             path,
             branch,
             previous.base_branch if previous else "HEAD",
-            previous.base_commit if previous else info[1],
+            creation_base or (previous.base_commit if previous else info[1]),
             info[1],
             previous.created_at_ms if previous else path.stat().st_mtime_ns // 1_000_000,
             ephemeral,
             targets,
         )
 
-    async def _get(self, name: str, *, optional: bool = False) -> Worktree | None:
+    async def _lookup(self, name: str) -> Worktree | None:
         anchor = await self.ensure_repo_anchor()
         try:
             wt = await asyncio.to_thread(self._discover, anchor, name)
@@ -122,7 +139,11 @@ class WorktreeManager:
             raise WorktreeError(str(exc)) from exc
         if wt:
             self._active[name] = wt
-        elif not optional:
+        return wt
+
+    async def _get(self, name: str) -> Worktree:
+        wt = await self._lookup(name)
+        if not wt:
             raise WorktreeError(f"Worktree not found: {name}")
         return wt
 
@@ -137,33 +158,46 @@ class WorktreeManager:
         flat = flatten_slug(name)
         async with self._lock:
             anchor = await self.ensure_repo_anchor()
-            if existing := await self._get(name, optional=True):
+            path = self._directory(anchor) / flat
+            if not allow_resume and await asyncio.to_thread(os.path.lexists, path):
+                raise WorktreeError(f"Worktree already exists: {name}")
+            if existing := await self._lookup(name):
                 if not allow_resume:
                     raise WorktreeError(f"Worktree already exists: {name}")
                 return existing
-            path = self._directory(anchor) / flat
             branch = branch_name_for_slug(name)
-            base, _ = await resolve_head_info(anchor.repo_root, timeout=self._timeout)
+            base, commit = await resolve_head_info(anchor.repo_root, timeout=self._timeout)
+            if base_ref != "HEAD":
+                commit = await _run_git(
+                    anchor.repo_root,
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    f"{base_ref}^{{commit}}",
+                    timeout=self._timeout,
+                )
             try:
                 await create_git_worktree(
-                    anchor.repo_root, path, branch, base_ref, timeout=self._timeout
+                    anchor.repo_root, path, branch, commit, timeout=self._timeout
                 )
-                wt = await finish_io(
-                    lambda: self._discover(anchor, name, new=True, ephemeral=ephemeral)
-                )
+                wt = await finish_io(lambda: self._discover(anchor, name, new=True))
                 if not wt:
                     raise WorktreeError(f"Missing new worktree: {name}")
                 targets = await perform_post_creation_setup(
                     anchor, path, self._security_config, self.config
                 )
+                if ephemeral:
+                    await finish_io(lambda: _mark_ephemeral(anchor, path, commit))
             except (OSError, ValueError) as exc:
                 raise WorktreeError(f"Cannot set up {path}: {exc}") from exc
             wt = replace(
-                wt, base_branch=base if base_ref == "HEAD" else base_ref, symlinked_targets=targets
+                wt,
+                base_branch=base if base_ref == "HEAD" else base_ref,
+                base_commit=commit,
+                is_ephemeral=ephemeral,
+                symlinked_targets=targets,
             )
             self._active[name] = wt
-            if ephemeral:
-                self._occupied.add(name)
             return wt
 
     async def create_ephemeral_worktree(self, *, base_ref: str = "HEAD") -> Worktree:
@@ -172,9 +206,11 @@ class WorktreeManager:
             if name in self._active:
                 continue
             try:
-                return await self.create_worktree(
+                wt = await self.create_worktree(
                     name, base_ref=base_ref, ephemeral=True, allow_resume=False
                 )
+                self._occupied.add(name)
+                return wt
             except WorktreeError as exc:
                 if "already exists" not in str(exc):
                     raise
@@ -230,15 +266,19 @@ class WorktreeManager:
         anchor = await self.ensure_repo_anchor()
         if wt.path == anchor.current_toplevel:
             raise WorktreeError("Cannot remove the startup workspace.")
-        await remove_git_worktree(anchor.repo_root, wt.path, wt.branch, timeout=self._timeout)
+        try:
+            await remove_git_worktree(anchor.repo_root, wt.path, wt.branch, timeout=self._timeout)
+        except BranchRemovalError:
+            self._active.pop(wt.name, None)
+            raise
         self._active.pop(wt.name, None)
         return WorktreeCleanupResult(wt.name, False, reason="clean")
 
-    async def _remove(self, name: str, discard: bool) -> WorktreeCleanupResult:
+    async def _removal_candidate(self, name: str, discard: bool) -> Worktree:
         wt = await self._get(name)
         if not discard and (reason := await self._reason(wt)):
             raise WorktreeError(f"{reason}. Use --discard to force removal.")
-        return await self._delete(wt)
+        return wt
 
     async def exit_worktree(
         self, *, action: ExitWorktreeAction = "keep", discard_changes: bool = False
@@ -250,9 +290,19 @@ class WorktreeManager:
             result = WorktreeCleanupResult(
                 s.worktree_name, True, Path(s.worktree_path), s.worktree_branch
             )
-            if action == "remove":
-                result = await self._remove(s.worktree_name, discard_changes)
+            wt = (
+                await self._removal_candidate(s.worktree_name, discard_changes)
+                if action == "remove"
+                else None
+            )
             await self._select(None)
+            if wt:
+                try:
+                    result = await self._delete(wt)
+                except (WorktreeError, asyncio.CancelledError):
+                    if await asyncio.to_thread(wt.path.is_dir):
+                        await self._select(s)
+                    raise
             return Path(s.original_cwd), result
 
     async def remove_worktree(
@@ -263,7 +313,7 @@ class WorktreeManager:
                 raise WorktreeError(
                     "Worktree occupied. For the active workspace use /worktree exit remove."
                 )
-            return await self._remove(name, discard_changes)
+            return await self._delete(await self._removal_candidate(name, discard_changes))
 
     async def auto_cleanup(
         self, name: str, *, base_commit: str | None = None
@@ -277,6 +327,8 @@ class WorktreeManager:
                     reason = "occupied or manual"
                 elif not (reason := await self._reason(wt, base_commit or wt.base_commit)):
                     return await self._delete(wt)
+            except BranchRemovalError as exc:
+                return WorktreeCleanupResult(name, True, branch=wt.branch, reason=str(exc))
             except WorktreeError as exc:
                 reason = str(exc)
             return WorktreeCleanupResult(
@@ -323,10 +375,12 @@ class WorktreeManager:
         skipped = []
         async with self._lock:
             entries = await self._scan()
+            anchor = await self.ensure_repo_anchor()
+            saved = await load_worktree_session(anchor.repo_root, self._security_config)
             for name, mtime in entries.items():
                 if not is_ephemeral_slug(name):
                     reason = "manual"
-                elif name in self._occupied:
+                elif name in self._occupied or (saved and saved.worktree_name == name):
                     reason = "occupied"
                 elif mtime > cutoff:
                     reason = "recent"
@@ -360,7 +414,8 @@ class WorktreeManager:
                     and wt.branch == s.worktree_branch
                     and original.is_absolute()
                     and await asyncio.to_thread(original.is_dir)
-                    and (await asyncio.to_thread(original.resolve)).is_relative_to(anchor.repo_root)
+                    and (origin := await resolve_repo_anchor(original, timeout=self._timeout))
+                    and origin.git_common_dir == anchor.git_common_dir
                     and wt.name not in self._occupied
                 ):
                     self._current_session = s

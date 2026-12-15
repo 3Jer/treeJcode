@@ -865,11 +865,16 @@ class AgentLoop:
     async def _leave_worktree(
         self, action: ExitWorktreeAction = "keep", discard_changes: bool = False
     ) -> WorktreeCleanupResult:
-        cwd, result = await self._require_worktrees().exit_worktree(
-            action=action, discard_changes=discard_changes
-        )
-        self._apply_workspace_cwd(cwd)
-        return result
+        active = self.active_worktree_session
+        try:
+            _, result = await self._require_worktrees().exit_worktree(
+                action=action, discard_changes=discard_changes
+            )
+            return result
+        finally:
+            # Branch cleanup can fail after Git has already removed the directory.
+            if active and not self.active_worktree_session:
+                self._apply_workspace_cwd(Path(active.original_cwd))
 
     async def exit_worktree(
         self, *, action: ExitWorktreeAction = "keep", discard_changes: bool = False

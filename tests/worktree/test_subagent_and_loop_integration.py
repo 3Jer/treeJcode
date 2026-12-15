@@ -231,3 +231,76 @@ async def test_cancelled_cleanup(git_repo):
         await task
     assert not await loop.list_worktrees()
     await loop.aclose()
+
+
+async def test_subagent_retains_commit_after_catalog_refresh(git_repo):
+    from treejcode.llm.base import TextDeltaEvent
+
+    root, git = git_repo
+
+    async def script():
+        (wt,) = await loop.list_worktrees()
+        await git(wt.path, "switch", "--detach")
+        assert not await loop.list_worktrees()
+        await git(wt.path, "switch", wt.branch)
+        await git(wt.path, "commit", "--allow-empty", "-m", "unique")
+        yield TextDeltaEvent(delta="changed")
+        yield MessageDoneEvent()
+
+    loop = make_loop(root, FakeLLMClient([script()]))
+    await loop.initialize_session()
+    result = await loop.subagent_manager.invoke(
+        dict(prompt="x", description="inspect", isolation="worktree", subagent_type="Explore")
+    )
+    assert "worktree_path" in result.metadata
+    assert (Path(result.metadata["worktree_path"]) / "shared").exists()
+    await loop.aclose()
+
+
+async def test_background_cancellation_before_first_response(git_repo):
+    root, _ = git_repo
+    loop = make_loop(root)
+    await loop.initialize_session()
+    manager = loop.subagent_manager
+    await manager.invoke(
+        dict(
+            prompt="wait",
+            description="inspect",
+            isolation="worktree",
+            run_in_background=True,
+            subagent_type="Explore",
+        )
+    )
+    (record,) = manager.list_records()
+    record.task.cancel()
+    await asyncio.gather(record.task, return_exceptions=True)
+    assert record.status == "cancelled" and not manager.running_count
+    assert not await loop.list_worktrees()
+    await loop.aclose()
+
+
+async def test_branch_deletion_error_recovers_main_workspace(git_repo, monkeypatch):
+    import pytest
+
+    from treejcode.worktree import WorktreeError, git_ops
+
+    root, git = git_repo
+    loop = make_loop(root)
+    wt = await loop.create_worktree("partial")
+    await loop.enter_worktree(wt.name)
+    run = git_ops._run_git
+
+    async def fail_branch(cwd, *args, timeout):
+        if args[0] == "branch":
+            raise WorktreeError("cannot delete branch")
+        return await run(cwd, *args, timeout=timeout)
+
+    monkeypatch.setattr(git_ops, "_run_git", fail_branch)
+    with pytest.raises(WorktreeError, match="branch"):
+        await loop.exit_worktree(action="remove")
+    assert not wt.path.exists() and loop.cwd == root and not loop.active_worktree_session
+    assert await git(root, "branch", "--list", wt.branch)
+    ephemeral = await loop._worktree_manager.create_ephemeral_worktree()
+    result = await loop._worktree_manager.auto_cleanup(ephemeral.name)
+    assert result.path is None and result.branch == ephemeral.branch
+    await loop.aclose()

@@ -129,3 +129,103 @@ async def test_session_file(git_repo):
     with pytest.raises(WorktreeError):
         await save_worktree_session(root, sec, None)
     assert (root / "shared").read_text() == "initial"
+
+
+async def test_checkout_hook_commit_is_not_the_auto_cleanup_base(git_repo):
+    root, git = git_repo
+    hook = root / ".git/hooks/post-checkout"
+    hook.write_text("#!/bin/sh\ngit commit --allow-empty -m created-by-hook\n")
+    hook.chmod(0o700)
+    base = await git(root, "rev-parse", "HEAD")
+    m = manager(root)
+    wt = await m.create_ephemeral_worktree()
+    assert wt.head_commit != base
+    assert (await m.auto_cleanup(wt.name)).kept and wt.base_commit == base
+
+
+async def test_auto_cleanup_without_original_base_retains_unique_commits(git_repo):
+    root, git = git_repo
+    m = manager(root)
+    wt = await m.create_ephemeral_worktree()
+    await git(wt.path, "commit", "--allow-empty", "-m", "retain after restart")
+    m.release_occupancy(wt.name)
+    fresh = manager(root)
+    await fresh.list_worktrees()
+    assert (await fresh.auto_cleanup(wt.name)).kept
+    assert wt.path.exists()
+
+
+async def test_manual_removal_failure_does_not_strand_active_session(git_repo):
+    root, _ = git_repo
+    m = manager(root)
+    wt = await m.create_worktree("demo")
+    await m.enter_worktree("demo", session_id="s")
+    state = root / ".treejcode/worktree_session.json"
+    state.unlink()
+    state.symlink_to(root / "shared")
+    with pytest.raises(WorktreeError):
+        await m.exit_worktree(action="remove")
+    assert m.current_session and wt.path.exists()
+
+
+async def test_managed_cleanup_does_not_remove_another_sessions_workspace(git_repo):
+    root, _ = git_repo
+    m = manager(root)
+    wt = await m.create_ephemeral_worktree()
+    m.release_occupancy(wt.name)
+    await m.enter_worktree(wt.name, session_id="active")
+    os.utime(wt.path, (1, 1))
+    fresh = manager(root)
+    assert not (await fresh.cleanup_stale_worktrees()).removed
+    assert wt.path.exists()
+
+
+async def test_unmanaged_checkout_matching_ephemeral_name_is_not_disposable(git_repo):
+    root, git = git_repo
+    path = root / ".treejcode/worktrees/agent-aaaaaa"
+    await git(root, "worktree", "add", "-b", "worktree-agent-aaaaaa", str(path))
+    os.utime(path, (1, 1))
+    assert not (await manager(root).cleanup_stale_worktrees()).removed
+    assert path.exists()
+
+
+async def test_restore_original_cwd_by_repository_identity(git_repo):
+    root, git = git_repo
+    other = root.parent / "outside"
+    await git(root, "worktree", "add", "-b", "outside", str(other))
+    m = manager(other)
+    wt = await m.create_worktree("demo")
+    await m.enter_worktree(wt.name, session_id="id")
+    restored, _ = await manager(other).restore_session_worktree("id")
+    assert restored and restored.path == wt.path
+    nested = root / "unrelated"
+    nested.mkdir()
+    await git(nested, "init")
+    state = root / ".treejcode/worktree_session.json"
+    state.write_text(json.dumps(dict(json.loads(state.read_text()), original_cwd=str(nested))))
+    restored, _ = await manager(root).restore_session_worktree("id")
+    assert restored is None
+
+
+async def test_ephemeral_collision_retries_and_named_stale_is_not_occupied(git_repo, monkeypatch):
+    root, _ = git_repo
+    m = manager(root)
+    taken = root / ".treejcode/worktrees/agent-aaaaaa"
+    taken.mkdir(parents=True)
+    (taken / "important").touch()
+    slugs = iter(["agent-aaaaaa", "agent-bbbbbb"])
+    monkeypatch.setattr("treejcode.worktree.manager.generate_agent_slug", lambda: next(slugs))
+    active = await m.create_ephemeral_worktree()
+    assert active.name == "agent-bbbbbb" and (taken / "important").exists()
+    old = await m.create_worktree("wf_01abcd", ephemeral=True)
+    os.utime(old.path, (1, 1))
+    assert (await m.cleanup_stale_worktrees()).removed == (old.name,)
+
+
+async def test_exit_does_not_dirty_primary_repository(git_repo):
+    root, git = git_repo
+    m = manager(root)
+    wt = await m.create_worktree("demo")
+    await m.enter_worktree(wt.name, session_id="sid")
+    await m.exit_worktree()
+    assert not await git(root, "status", "--porcelain=v1", "-uall")

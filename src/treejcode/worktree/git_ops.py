@@ -10,6 +10,10 @@ from pathlib import Path
 from .models import RepoAnchor, WorktreeChangeStatus, WorktreeError
 
 
+class BranchRemovalError(WorktreeError):
+    """Git removed the checkout but could not remove its branch."""
+
+
 class GitError(WorktreeError):
     def __init__(self, message: str, code: int | None = None) -> None:
         super().__init__(message)
@@ -219,4 +223,6 @@ async def remove_git_worktree(
             await retry("branch", "-D", "--", branch)
         except WorktreeError as exc:
             if "not found" not in str(exc):
-                raise
+                raise BranchRemovalError(
+                    f"Directory removed, branch {branch} retained: {exc}"
+                ) from exc
