@@ -33,12 +33,12 @@ uv run treejcode                     # launch TUI (also --sessions, --resume [ID
 
 ## 4. Architectural Invariants (Non-Negotiable)
 1. **Async-first everywhere**:
-   - All I/O (HTTP streaming, TUI, subprocesses such as `Bash`/hooks/git, MCP, subagents, future teams) must use `asyncio`.
+   - All I/O (HTTP streaming, TUI, subprocesses such as `Bash`/hooks/git, MCP, subagents, teams) must use `asyncio`.
    - Offload blocking disk/YAML operations via `asyncio.to_thread` (or `treejcode._disk.finish_io` for cancellation-safe persistence). Never use blocking network I/O (`requests`, sync `httpx.Client`) or blocking subprocess calls on the event loop.
 2. **Strict Engine / UI separation & layer boundaries** (enforced via AST tests in `tests/core/test_boundaries.py`):
    - None of the non-UI packages — `treejcode.llm`, `treejcode.session`, `treejcode.tools`, `treejcode.core`, `treejcode.security`, `treejcode.mcp`, `treejcode.memory`, `treejcode.commands`, `treejcode.skills`, `treejcode.hooks`, `treejcode.multiagent`, `treejcode.worktree` (or any future core package) — may import `treejcode.ui` or `textual`.
    - Conversely, `treejcode.ui` MUST NEVER import `treejcode.llm` (or `LLMClient`/`StreamEvent`/`StreamTurnAccumulator`); UI consumes `AgentLoop` (`AsyncIterator[AgentEvent]`) and `commands` (`UIController` protocol) exclusively.
-   - Respect directional internal boundaries: `tools` ↛ `security`/`core`; `security` ↛ `llm`/`core`; `session` ↛ `core`/`memory`; `commands`/`skills`/`hooks`/`multiagent` ↛ `llm`; `multiagent` ↛ `core.agent_loop` (use dependency-inversion protocols such as `ChildAgentRunner`). `worktree` ↛ `core`/`multiagent`/`commands`/`hooks`/`skills`/`mcp`/`memory`/`llm`. Add any new package to `tests/core/test_boundaries.py`.
+   - Respect directional internal boundaries: `tools` ↛ `security`/`core`; `security` ↛ `llm`/`core`; `session` ↛ `core`/`memory`; `commands`/`skills`/`hooks`/`multiagent` ↛ `llm`; `multiagent` ↛ `core.agent_loop` (use dependency-inversion protocols such as `ChildAgentRunner` and `PersistentAgentRunner`, including in `multiagent/team`). `worktree` ↛ `core`/`multiagent`/`commands`/`hooks`/`skills`/`mcp`/`memory`/`llm`. Add any new package to `tests/core/test_boundaries.py`.
 3. **No mutable global runtime state & never call `os.chdir()`**:
    - Never rely on process-wide globals, `os.chdir()`, or implicit `os.getcwd()` / `Path.cwd()` inside engine, tool, security, or worktree logic (only `cli.py` reads `Path.cwd()` once at process startup).
    - Pass explicit configuration/context objects (`cwd`, `ToolContext`, `config`, `client`, `session`) so `v13.0` SubAgents, `v14.0` Git Worktrees, and `v15.0` Agent Teams run safely in parallel.
@@ -57,7 +57,8 @@ uv run treejcode                     # launch TUI (also --sessions, --resume [ID
   - Config formats: permissions in JSON (`permissions.json`, `permissions.local.json`); MCP & Hooks in YAML (`config.yaml`, `config.local.yaml`); Markdown + YAML frontmatter for memory entries, skills, and subagent definitions.
   - Project instruction stack (load order): `~/.treejcode/TREEJCODE.md` → `AGENTS.md` → `TREEJCODE.md` → `TREEJCODE.local.md`.
   - Worktrees live under the primary repository's `.treejcode/worktrees/`. Keep session and memory storage at the primary root. Reserve workspace switching for the human-controlled `/worktree` command.
-  - Built-in tool names: PascalCase (`ReadFile`, `WriteFile`, `EditFile`, `Bash`, `Glob`, `Grep`, `ToolSearch`, `LoadSkill`, `Agent`, `TaskOutput`); MCP tools use `mcp__<server>__<tool>`.
+  - Teams are session-local. Keep audit files under the primary root in `.treejcode/teams/<name>/`. Only the Lead manages membership. Bind the four collaboration tools to each caller and exclude all team tools from ordinary subagents and forks.
+  - Built-in tool names: PascalCase (`ReadFile`, `WriteFile`, `EditFile`, `Bash`, `Glob`, `Grep`, `ToolSearch`, `LoadSkill`, `Agent`, `TaskOutput`, `TeamCreate`, `TeamDelete`, `TeamSpawn`, `TeamStop`, `TeamWait`, `TaskCreate`, `TaskUpdate`, `TaskList`, `SendMessage`); MCP tools use `mcp__<server>__<tool>`.
 
 ## 6. Definition of Done (Per Milestone)
 Before claiming a milestone complete:
