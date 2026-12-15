@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
+from treejcode.worktree.git_ops import git_environment
+
 
 @dataclass(frozen=True)
 class EnvironmentContext:
@@ -34,7 +36,13 @@ class EnvironmentContext:
 async def _git(cwd: Path, timeout: float, *args: str) -> str | None:
     try:
         process = await asyncio.create_subprocess_exec(
-            "git", *args, cwd=cwd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            "git",
+            *args,
+            cwd=cwd,
+            env=git_environment(),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
         )
     except OSError:
         return None
