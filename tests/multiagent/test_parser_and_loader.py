@@ -21,7 +21,7 @@ async def test_discovery(tmp_path):
         )
     (project / "b.md").write_text(doc("EXPLORE"))
     (project / "c.md").write_text(doc("unsafe", "permissionMode: bypassPermissions"))
-    (project / "d.md").write_text(doc("future", "isolation: worktree"))
+    (project / "d.md").write_text(doc("bad", "isolation: docker"))
     (project / "e.md").write_text(doc("big", body="好" * 500))
     (project / "f.md").symlink_to(user / "a.md")
     (project / "g.md").write_bytes(b"a" * 1048577)
@@ -38,7 +38,7 @@ async def test_discovery(tmp_path):
     assert agent.disallowed_tools == ("Bash",) and agent.description == "Look around"
     assert agent.system_prompt == "Inspect the code."
     assert len(result.warnings) == 6
-    assert any("v14.0" in w.reason for w in result.warnings)
+    assert any("isolation" in w.reason for w in result.warnings)
     assert any("bypassPermissions" in w.reason for w in result.warnings)
     result = await discover_agents(
         tmp_path,

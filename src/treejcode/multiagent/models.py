@@ -9,6 +9,7 @@ from treejcode.core.events import FinishReason
 from treejcode.security.models import PermissionMode
 from treejcode.session.models import Message, TokenUsage
 
+type IsolationMode = Literal["worktree"]
 type QuerySource = Literal["main", "subagent", "fork", "hook_agent"]
 type AgentSource = Literal["project", "user", "builtin"]
 type SubAgentContextMode = Literal["fresh", "fork"]
@@ -34,6 +35,7 @@ class AgentDefinition:
     background: bool = False
     read_only: bool = False
     overridden_from: tuple[AgentSource, ...] = ()
+    isolation: IsolationMode | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +77,11 @@ class SubAgentSpawnSpec:
     fork_snapshot: ForkParentSnapshot | None = None
     seeded_messages: tuple[Message, ...] = ()
     enable_hooks: bool = True
+    isolation: IsolationMode | None = None
+    worktree_name: str | None = None
+    worktree_path: Path | None = None
+    worktree_branch: str | None = None
+    worktree_read_only_roots: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +95,8 @@ class SubAgentOutcome:
     iterations: int
     usage: TokenUsage
     error: str = ""
+    worktree_path: str | None = None
+    worktree_branch: str | None = None
 
 
 @dataclass(slots=True)
@@ -102,6 +111,8 @@ class SubAgentRunRecord:
     iterations: int = 0
     final_text: str = ""
     error: str = ""
+    worktree_path: str | None = None
+    worktree_branch: str | None = None
     usage: TokenUsage = field(default_factory=TokenUsage)
     finish_reason: FinishReason | None = None
     task: asyncio.Task[SubAgentOutcome] | None = None
@@ -117,3 +128,5 @@ class TaskNotification:
     summary: str
     iterations: int
     error: str = ""
+    worktree_path: str | None = None
+    worktree_branch: str | None = None

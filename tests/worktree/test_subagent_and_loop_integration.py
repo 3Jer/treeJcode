@@ -111,3 +111,123 @@ async def test_cleanup_task(git_repo, monkeypatch):
     assert task is loop._stale_cleanup_task
     await loop.aclose()
     assert task.done()
+
+
+async def test_isolation(git_repo):
+    from multiagent.test_integration import RoutedFake, answer, calls
+
+    root, _ = git_repo
+    agents = root / ".treejcode/agents"
+    agents.mkdir(parents=True)
+    (agents / "worker.md").write_text(
+        "---\nname: worker\ndescription: edit\nisolation: worktree\n---\nedit"
+    )
+    barrier = asyncio.Barrier(2)
+
+    async def write(label):
+        await barrier.wait()
+        for event in calls(("WriteFile", dict(path="shared", content=label))):
+            yield event
+
+    def route(messages):
+        if len(messages) == 1:
+            label = messages[0].text_content().splitlines()[-1]
+            if label != "clean":
+                return write(label)
+        return answer("done")
+
+    client = RoutedFake(route)
+    loop = make_loop(root, client, mode="acceptEdits")
+    await loop.initialize_session()
+    manager = loop.subagent_manager
+    assert manager.get_definition("worker").isolation == "worktree"
+    params = dict(prompt="x", description="edit", subagent_type="worker")
+    for options in [dict(parent_mode="plan"), dict(query_source="hook_agent")]:
+        result = await manager.invoke(params, **options)
+        assert result.is_error and "worktree" in result.content.lower()
+    assert not await loop.list_worktrees()
+
+    async def invoke(label):
+        return await loop._registry.execute("Agent", {**params, "prompt": label}, ToolContext(root))
+
+    async with asyncio.timeout(8):
+        results = await asyncio.gather(invoke("one"), invoke("two"))
+    for label, result in zip(("one", "two"), results, strict=True):
+        assert not result.is_error, result.content
+        path = Path(result.metadata["worktree_path"])
+        assert (path / "shared").read_text() == label
+        assert str(path) in result.content and result.metadata["worktree_branch"] in result.content
+        assert any(
+            f"Working directory: {path}" in r.system_prompt
+            and "<worktree-context>" in r.messages[0].text_content()
+            for r in client.requests
+        )
+    clean = await invoke("clean")
+    assert clean.content == "done" and "worktree_path" not in clean.metadata
+    assert len(await loop.list_worktrees()) == 2 and (root / "shared").read_text() == "initial"
+    await loop.aclose()
+
+
+async def test_worktree_fork(git_repo):
+    from multiagent.test_integration import RoutedFake, answer, calls, collect, delegate
+    from treejcode.core.prompt import PromptContext
+
+    root, _ = git_repo
+
+    def route(messages):
+        if "<fork_boilerplate>" in messages[-1].text_content():
+            return calls(("WriteFile", dict(path="shared", content="child")))
+        if len(messages) == 1:
+            return calls(delegate(isolation="worktree"))
+        return answer("ok")
+
+    client = RoutedFake(route)
+    loop = make_loop(root, client, mode="acceptEdits", model_override="same")
+    await collect(loop)
+    manager = loop.subagent_manager
+    (record,) = manager.list_records()
+    outcome = await asyncio.wait_for(record.task, 5)
+    parent = client.requests[0]
+    child = next(
+        r for r in client.requests if "<fork_boilerplate>" in r.messages[-1].text_content()
+    )
+    assert child.model == parent.model == "same" and child.system_prompt == parent.system_prompt
+    assert child.tools == parent.tools and child.messages[:-2] == parent.messages
+    assert child.messages[-2] == loop.conversation.messages[1]
+    assert "<worktree-context>" in child.messages[-1].text_content()
+    assert record.worktree_path and record.worktree_path == outcome.worktree_path
+    assert (Path(record.worktree_path) / "shared").read_text() == "child"
+    assert (root / "shared").read_text() == "initial"
+    (notice,) = manager.reminder_provider.get_reminders(PromptContext(root, "default", "plan", 1))
+    assert f"<worktree-path>{record.worktree_path}</worktree-path>" in notice.content
+    assert f"<worktree-branch>{record.worktree_branch}</worktree-branch>" in notice.content
+    result = await manager.get_task_output(record.task_id)
+    assert result.metadata["worktree_path"] == record.worktree_path
+    await loop.aclose()
+
+
+async def test_cancelled_cleanup(git_repo):
+    import pytest
+
+    root, _ = git_repo
+    started = asyncio.Event()
+
+    async def wait():
+        started.set()
+        await asyncio.Event().wait()
+        yield MessageDoneEvent()
+
+    loop = make_loop(root, FakeLLMClient([wait()]))
+    await loop.initialize_session()
+    manager = loop.subagent_manager
+    task = asyncio.create_task(
+        manager.invoke(
+            dict(description="wait", prompt="wait", subagent_type="Explore", isolation="worktree")
+        )
+    )
+    await asyncio.wait_for(started.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not await loop.list_worktrees()
+    await loop.aclose()
