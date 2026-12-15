@@ -50,14 +50,43 @@ def resolve_sandbox_path(raw_path: str, cwd: Path) -> Path:
         raise PathResolutionError(f"Cannot resolve path {raw_path!r}: {exc}") from exc
 
 
+def worktree_common_dir(cwd: Path) -> Path | None:
+    # Never turn an arbitrary directory named in an untrusted .git file into a writable mount.
+    from treejcode.worktree.git_ops import git_directories
+
+    try:
+        dirs = git_directories(cwd)
+        if dirs:
+            directory, common = dirs
+            if common.name == ".git" and directory.parent == common / "worktrees":
+                backlink = (directory / "gitdir").read_text().strip()
+                if (directory / backlink).resolve() == cwd / ".git":
+                    return common
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return None
+
+
 def allowed_roots(cwd: Path, config: SecurityConfig) -> tuple[Path, ...]:
     """Resolve all allowed roots against the explicit workspace."""
-    return tuple(
+    roots = tuple(
         dict.fromkeys(
             resolve_sandbox_path(root, cwd)
             for root in (".", tempfile.gettempdir(), *config.extra_allowed_roots)
         )
     )
+
+    if common := worktree_common_dir(roots[0]):
+        # A repository under the system temp directory would otherwise be writable.
+        return (
+            roots[0],
+            *(
+                p
+                for p in roots[1:]
+                if not common.parent.is_relative_to(p) and not p.is_relative_to(common.parent)
+            ),
+        )
+    return roots
 
 
 def config_roots(cwd: Path, config: SecurityConfig) -> tuple[Path, Path]:
