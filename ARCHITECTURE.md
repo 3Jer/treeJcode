@@ -10,9 +10,9 @@
 ### 1.1 双工作区约定
 - **代码仓库**：`/home/yefei/projects/treeJcode`
 - **Obsidian 知识库**：`/mnt/c/Users/zhouy/Documents/data/obsidian/coding agent/`
-  - `文档/ch2.md` – `ch15.md`：14 章理论原文
-  - `笔记/chX.md`：用户仅记录本章学习内容（`# 内容`）；由 AI 基于 `文档/chX.md` + 笔记内容起草设计框架，并在讨论定稿后追加到文件末尾（`# 设计框架` / `## 第一版`，后续若有大改再追加 `## 第二版`）
-  - `问题/chX.md`：每章设计评审挖出的避坑点、盲区与状态追踪（✅ 已合入 / 🟡 部分处理 / ⏳ 待演进）
+  - `文档/ch2.md` – `ch15.md`：14 章理论原文（原文使用 `MewCode` / `.mewcode/` / `MEWCODE.md` 等示例命名，落地到本仓库时统一映射为 `treeJcode` / `.treejcode/` / `TREEJCODE.md` 与实际工具名）
+  - `笔记/chX.md`：用户记录本章学习内容（自 `ch4` 起标准化为 `# 内容`）；由 AI 基于 `文档/chX.md` + 笔记内容起草设计框架，并在讨论定稿后追加到文件末尾（`# 设计框架` / `## 第一版`，后续若有大改再追加 `## 第二版`；早期 `ch2`/`ch3`/`ch7` 标题层级略有历史差异）
+  - `问题/chX.md`：每章设计评审挖出的避坑点、盲区与状态追踪（✅ 已合入 / 🟡 部分处理 / ⏳ 待演进；自 `ch6` 起统一为状态表格）
 
 ### 1.2 单章标准闭环（每章单独开新对话）
 1. **读图与对齐**：新对话先读 `ARCHITECTURE.md`、`AGENTS.md`、本章 `文档/chX.md`、`笔记/chX.md`（用户记录的学习内容）及上游已落地接口。
@@ -21,29 +21,33 @@
    - 在 `笔记/chX.md` 末尾追加定稿的设计框架（`# 设计框架` / `## 第一版`，若多轮迭代则顺延追加）；
    - 新建 `问题/chX.md`（归档本轮评审挖出的避坑点与处理状态）；
    - 生成 `docs/specs/vX.0-<slug>.md`（作为 Codex 的 Approved Design Spec）。
-4. **Codex + Superpowers 落地**：在 VS Code（WSL）里**新开一个 Codex 聊天**，明确跳过 `brainstorming`，直接执行 `writing-plans → TDD → 两阶段 Review → verification`（`uv run pytest` + `uv run ruff check src tests`）。
-5. **归档交接**：合并回 `main` 后，更新本文档第 2 节的里程碑状态与第 6 节的已落地接口速查，进入下一章。
+4. **Codex + Superpowers 落地**：在 VS Code（WSL）里**新开一个 Codex 聊天**，明确跳过 `brainstorming`，直接执行 `writing-plans → TDD → 两阶段 Review → verification`（`uv run pytest` + `uv run ruff check src tests` + `uv run ruff format --check src tests`）。
+5. **归档交接**：合并回 `main` 后，同步更新本文档第 2 节里程碑状态、第 3 节目录蓝图与第 6 节已落地接口速查（若新增依赖或边界规则，同步更新 `AGENTS.md`），再进入下一章。
 
 ---
 
 ## 2. 五层架构与 14 模块演进总览
 
-| 架构层 | 版本 | 状态 | 模块名称 | 核心职责 | 对应文档 | Spec |
+| 架构层 | 版本 | 状态 | 模块名称 | 核心职责（以实际落地 / 原文规划为准） | 对应文档 | Spec |
 | :--- | :--- | :---: | :--- | :--- | :--- | :--- |
-| **L1 核心引擎与交互** | `v2.0` | ✅ | LLM Client、对话管理与 TUI | Anthropic/OpenAI `httpx` 手写 SSE、Extended Thinking、`ConversationManager`、Textual TUI | `文档/ch2.md` | [`v2.0-llm-tui.md`](./docs/specs/v2.0-llm-tui.md) |
-| | `v3.0` | ✅ | Function Calling 与工具系统 | `Tool`/`BaseTool`/`ToolContext`/`ToolResult`、`ToolRegistry`+中间件、6 大核心工具、双协议流式 `tool_use`/`tool_result` | `文档/ch3.md` | [`v3.0-tools.md`](./docs/specs/v3.0-tools.md) |
-| | `v4.0` | ⏳ | ReAct 范式与 Agent Loop | 自主 `while` 循环、`AgentEvent` 流、三层终止防护、并发/串行工具分批调度、正式接入 TUI | `文档/ch4.md` | `docs/specs/v4.0-agent-loop.md` |
-| | `v5.0` | ⏳ | System Prompt 工程 | 分段式 `SystemPromptBuilder`（角色、准则、任务范式、工具指南、运行时环境上下文） | `文档/ch5.md` | `docs/specs/v5.0-system-prompt.md` |
-| **L2 安全与外部生态** | `v6.0` | ⏳ | 五层纵深权限防御 | 危险命令黑名单、路径沙箱、权限规则引擎、交互审批回调（以 `ToolMiddleware` 接入） | `文档/ch6.md` | `docs/specs/v6.0-permissions.md` |
-| | `v7.0` | ⏳ | MCP 开放工具生态 | JSON-RPC 2.0 MCP 客户端（`stdio` & Streamable HTTP），无缝适配注册进 `ToolRegistry` | `文档/ch7.md` | `docs/specs/v7.0-mcp.md` |
-| **L3 长程上下文与记忆** | `v8.0` | ⏳ | 上下文压缩与 Token 管理 | Token 预算监控、工具输出截断/清理（预防）+ Auto-Compact 摘要旧轮次（兜底） | `文档/ch8.md` | `docs/specs/v8.0-compaction.md` |
-| | `v9.0` | ⏳ | 跨会话持久化与分层记忆 | 会话保存/恢复、分层记忆、项目指令文件（`TREEJCODE.md`）加载 | `文档/ch9.md` | `docs/specs/v9.0-memory.md` |
-| **L4 命令与可编程编排** | `v10.0` | ⏳ | Slash Command 框架 | 命令注册、解析、统一 Handler 签名、别名与分发 | `文档/ch10.md` | `docs/specs/v10.0-commands.md` |
-| | `v11.0` | ⏳ | Skill 可复用技能包 | Markdown + YAML Frontmatter SOP、两阶段渐进式披露、`inline` / `fork` 执行模式 | `文档/ch11.md` | `docs/specs/v11.0-skills.md` |
-| | `v12.0` | ⏳ | Hook 生命周期钩子 | 生命周期事件（含 `pre_tool_use` 否决）、条件匹配、`command`/`prompt`/`http` + 可插拔 `agent` 执行器 | `文档/ch12.md` | `docs/specs/v12.0-hooks.md` |
-| **L5 多 Agent 与并行隔离** | `v13.0` | ⏳ | SubAgent 子任务分发 | Agent-as-a-Tool、隔离独立上下文、定义式专家与动态助手、接通 `v12` `agent` Hook 执行器 | `文档/ch13.md` | `docs/specs/v13.0-subagents.md` |
-| | `v14.0` | ⏳ | Git Worktree 并行隔离 | `WorktreeManager`、Slug 安全校验、Worktree 生命周期管理（结合独立 `cwd` 上下文） | `文档/ch14.md` | `docs/specs/v14.0-worktree.md` |
-| | `v15.0` | ⏳ | 多 Agent 团队协作 | Team 拓扑、任务/消息协同、多执行后端（In-process / Tmux / iTerm2） | `文档/ch15.md` | `docs/specs/v15.0-teams.md` |
+| **L1 核心引擎与交互** | `v2.0` | ✅ | LLM Client、对话管理与 TUI | Anthropic/OpenAI `httpx` 手写 SSE、Extended Thinking、`ConversationManager`、Textual TUI（后续扩展 Prompt Caching、`model`/`max_tokens` 覆盖、`prompt_too_long` 错误分类） | `文档/ch2.md` | [`v2.0-llm-tui.md`](./docs/specs/v2.0-llm-tui.md) |
+| | `v3.0` | ✅ | Function Calling 与工具系统 | `Tool`/`BaseTool`/`ToolContext`/`ToolResult`、`ToolRegistry`（含 `scoped()`）+ 中间件、6 大核心工具（`ReadFile`/`WriteFile`/`EditFile`/`Bash`/`Glob`/`Grep`）、双协议流式 `tool_use`/`tool_result` | `文档/ch3.md` | [`v3.0-tools.md`](./docs/specs/v3.0-tools.md) |
+| | `v4.0` | ✅ | ReAct 范式与 Agent Loop | 自主 `while` 循环、`AgentEvent` 流、三层终止防护（含 `Esc` 取消与孤儿 `tool_use` 自愈）、读写分批并发/串行调度、Plan Mode（后由 `v6` 统一接管）、正式接入 TUI | `文档/ch4.md` | [`v4.0-agent-loop.md`](./docs/specs/v4.0-agent-loop.md) |
+| | `v5.0` | ✅ | System Prompt 工程 | 7 段式 `SystemPromptBuilder`、7→3 `PromptPipeline`、会话不可变 `EnvironmentContext`、`<system-reminder>` 动态注入（`ReminderProvider` `prefix`/`suffix` 槽）、工具描述双保险 | `文档/ch5.md` | [`v5.0-system-prompt.md`](./docs/specs/v5.0-system-prompt.md) |
+| **L2 安全与外部生态** | `v6.0` | ✅ | 五层纵深权限防御与 OS 沙箱 | L0 敏感路径保护、L1 危险命令黑名单（含子命令切分）、L2 路径沙箱、L3 规则引擎（`deny > ask > allow`）、L4 模式 + L5 HITL 学习环；Linux `bwrap` + cBPF `seccomp` OS 沙箱与 `auto_allow` 联动 | `文档/ch6.md` | [`v6.0-permissions.md`](./docs/specs/v6.0-permissions.md) |
+| | `v7.0` | ✅ | MCP 开放工具生态 | JSON-RPC 2.0 MCP Client（**当前仅实现 `StdioTransport`**，Streamable HTTP 预留 `MCPTransport` 协议暂未实现）、YAML 配置（剥离 API Key）、`mcp__<server>__<tool>` 包装、10% 阈值客户端延迟加载（`ToolSearch`） | `文档/ch7.md` | [`v7.0-mcp.md`](./docs/specs/v7.0-mcp.md) |
+| **L3 长程上下文与记忆** | `v8.0` | ✅ | 上下文压缩与 Token 管理 | L0 工具输出 `<tmpdir>` 落盘溢出（`<persisted-output>`，50K/200K）、混合 Token 水位追踪、Anthropic `cache_control` 断点 + 缓存计量、9 段式 Auto/Force/Emergency Compact（3 次失败熔断 + 确定性裁剪）、`PostCompactAttachmentProvider` | `文档/ch8.md` | [`v8.0-compaction.md`](./docs/specs/v8.0-compaction.md) |
+| | `v9.0` | ✅ | 跨会话持久化与分层记忆 | 追加式 JSONL 会话 WAL + 崩溃链路修复（`--sessions`/`--resume`/`--no-session`）、4 层指令栈（`~/.treejcode/TREEJCODE.md` → `AGENTS.md` → `TREEJCODE.md` → `TREEJCODE.local.md` + `@include`）、项目级 `.treejcode/memory/` 4 类自动记忆与 `MEMORY.md`、后台受限 `autoDream` 整合 | `文档/ch9.md` | [`v9.0-memory.md`](./docs/specs/v9.0-memory.md) |
+| **L4 命令与可编程编排** | `v10.0` | ✅ | Slash Command 框架 | 线程安全 `CommandRegistry`、解析器、`CommandDispatcher`、`UIController` 解耦、3 类命令（`local`/`local-ui`/`prompt`）+ 别名 + Tab 补全、首批内置命令（吸收 `/sandbox`、新增 `/resume`、舍弃 `/do`；截至 `v13` 共 13 个内置命令） | `文档/ch10.md` | [`v10.0-commands.md`](./docs/specs/v10.0-commands.md) |
+| | `v11.0` | ✅ | Skill 可复用技能包 | Markdown + YAML Frontmatter SOP、3 级发现（`project > user > builtin`，单文件与目录 Skill）、`LoadSkill` 两阶段披露、`inline`/`fork`（`ForkSkillRunner`）执行、压缩重注入、动态投射 Slash Command + `/skills`、3 内置 Skill（`commit`/`review`/`skill-creator`） | `文档/ch11.md` | [`v11.0-skills.md`](./docs/specs/v11.0-skills.md) |
+| | `v12.0` | ✅ | Hook 生命周期钩子 | 11 个生命周期事件（含 `pre_tool_use` 否决）、扁平条件表达式、`command`/`prompt`/`http` + 可插拔 `agent` 执行器、3 层 YAML 合并与 `id` 覆盖、上下文敏感变量转义、`--no-hooks` 与 `/hooks`（跨工具/安全/引擎协同） | `文档/ch12.md` | [`v12.0-hooks.md`](./docs/specs/v12.0-hooks.md) |
+| **L5 多 Agent 与并行隔离** | `v13.0` | ✅ | SubAgent 子任务分发 | `Agent` + `TaskOutput` 工具、定义式专家（3 级发现 + 6 层漏斗 + 4 内置专家 + 模型别名）与 Fork 式（4 重字节一致 Prompt Cache 保活 + `depth <= 2` 防递归）、Fail-Closed `dontAsk` 模式、`HookEngine.fork_for_subagent()` + `SubAgentHookRunner` 接通 `v12` `agent` Hook、`/agents` | `文档/ch13.md` | [`v13.0-subagents.md`](./docs/specs/v13.0-subagents.md) |
+| | `v14.0` | ⏳ | Git Worktree 并行隔离 | 补齐安全层文件系统维度隔离：`WorktreeManager`、Slug 安全校验（`/` → `+`）、无交互 `git worktree` + 快速恢复、创建后设置（本地配置复制/`core.hooksPath`/大目录软链）、无 `chdir` 显式 `cwd` 切换与 `worktree_session.json`（对接 `--resume`）、3 层 Fail-Closed 清理、接通 SubAgent `isolation: "worktree"` 与 `/worktree` | `文档/ch14.md` | `docs/specs/v14.0-worktree.md` |
+| | `v15.0` | ⏳ | 多 Agent 团队协作 | 持久网状 Team（`TeamCreate`/`TeamDelete` + `Agent(team_name, name)`）、共享任务 DAG（`TaskCreate`/`TaskUpdate`/`TaskList`/`TaskGet`/`TaskStop`）、`SendMessage` 点对点与结构化协议（`shutdown_*`/`plan_approval_*`/`idle_notification`）、空闲唤醒、多执行后端（`in-process`/`tmux`，`iTerm2` 仅 macOS）、Worktree 合并收拢、`Coordinator Mode`（工具收敛 + 4 阶段工作流） | `文档/ch15.md` | `docs/specs/v15.0-teams.md` |
+
+> **说明**：
+> - `v2.0`–`v12.0` 已合入 `main`（`9cbbeec`）；`v13.0` 已在分支 `v13-subagents`（`af8d35b`）完成实现与验证。
+> - 跨章刻意延后的非阻塞增强项（如 `v6` macOS/Windows OS 沙箱与 `.env` 读取脱敏、`v7` Streamable HTTP / MCP Resources & Prompts / `/mcp` 命令、`v8` L1 microcompact、`v12` 扩展 Hook 事件等）统一在各章 `问题/chX.md` 以 `🟡`/`⏳` 追踪，不阻塞主线版本推进。
 
 ---
 
@@ -53,87 +57,126 @@
 
 ```text
 src/treejcode/
-├── __init__.py         # ✅ v2.0
-├── cli.py              # ✅ v2.0: CLI 入口 (`uv run treejcode`)
-├── config.py           # ✅ v2.0: AppConfig / LLMConfig (.env + 环境变量)
-├── llm/                # ✅ v2.0–v3.0: LLMClient 协议、httpx 手写 SSE、Anthropic/OpenAI 适配、FakeLLMClient
-├── session/            # ✅ v2.0–v3.0 (⏳ v9.0 扩展): ContentBlock/Message/TokenUsage、ConversationManager、StreamTurnAccumulator
-├── tools/              # ✅ v3.0: Tool/BaseTool/ToolContext/ToolResult/ToolMiddleware、ToolRegistry、6 大内置工具
-├── core/               # ⏳ v4.0, v5.0, v8.0: AgentLoop、AgentEvent、RuntimeContext、PromptBuilder、Compactor
-├── security/           # ⏳ v6.0: 五层防御策略、审批回调与权限中间件
-├── mcp/                # ⏳ v7.0: MCP JSON-RPC Client、stdio/HTTP 传输层、Tool 桥接器
-├── commands/           # ⏳ v10.0: Slash Command 注册、解析与内置命令
-├── skills/             # ⏳ v11.0: Skill 发现、Frontmatter 解析、两阶段加载
-├── hooks/              # ⏳ v12.0: 生命周期 Hook 引擎与执行器
-├── multiagent/         # ⏳ v13.0–v15.0: SubAgent、WorktreeManager、Agent Team & Backends
-└── ui/                 # ✅ v2.0+ (⏳ v4.0 接入 AgentLoop): Textual TUI（纯事件消费者）
+├── __init__.py         # ✅ v2.0: 包版本号
+├── _disk.py            # ✅ v9.0+: 安全路径检查、普通文件/链接校验、抗取消 finish_io()
+├── cli.py              # ✅ v2.0–v13.0: CLI 入口 (`uv run treejcode`) 与全链路依赖装配
+├── config.py           # ✅ v2.0–v13.0: AppConfig 及 10 个子配置模型 (.env + 环境变量)
+├── llm/                # ✅ v2.0–v13.0: LLMClient 协议、httpx 手写 SSE、Anthropic/OpenAI 适配、Prompt Cache、FakeLLMClient
+├── session/            # ✅ v2.0–v13.0: ContentBlock/Message/TokenUsage、ConversationManager、JSONL WAL 持久化与崩溃修复
+├── tools/              # ✅ v3.0–v13.0: Tool/BaseTool/ToolContext/CommandWrapper/ToolMiddleware、ToolRegistry(scoped)、6 大内置工具
+├── core/               # ✅ v4.0–v13.0: AgentLoop、16 种 AgentEvent、调度器、取消管理、ForkSkillRunner
+│   ├── prompt/         # ✅ v5.0: 7 段系统提示词、EnvironmentContext、ReminderProvider、PromptPipeline
+│   └── compaction/     # ✅ v8.0: L0 落盘溢出、混合 Token 追踪、9 段式 ContextCompactor、PostCompactAttachmentProvider
+├── security/           # ✅ v6.0–v13.0: L0–L4 PermissionEngine、PermissionMiddleware、RuleStore、Blacklist、Linux bwrap+seccomp OsSandbox
+├── mcp/                # ✅ v7.0: MCP JSON-RPC Client、StdioTransport、YAML 加载、MCPToolWrapper、ToolSearch 延迟加载
+├── memory/             # ✅ v9.0: 4 层指令文件+@include、MemoryStore/MEMORY.md、MemoryExtractor、受限工具牢笼与 autoDream 整合
+├── commands/           # ✅ v10.0–v13.0: CommandRegistry、解析器、CommandDispatcher、UIController 协议与 13 个内置命令 (builtins/)
+├── skills/             # ✅ v11.0: 3 级 Skill 发现与解析、LoadSkillTool、SkillManager、SkillAttachmentProvider、3 内置 Skill (builtins/)
+├── hooks/              # ✅ v12.0: 11 事件 HookEngine、条件/变量引擎、4 类执行器、HookReminderProvider、fork_for_subagent()
+├── multiagent/         # ✅ v13.0 (⏳ v15.0 扩展): SubAgent 发现/过滤/Fork 保活/后台托管/SubAgentHookRunner/Agent+TaskOutput 工具；v15.0 扩展 Team & Backends
+│                       #   注：v14.0 WorktreeManager 落位（独立 worktree/ 包或归属 multiagent/）待 v14.0 设计定稿
+└── ui/                 # ✅ v2.0–v13.0: Textual TUI（纯事件与命令消费者，含审批弹窗、命令补全、状态栏）
 ```
 
 ---
 
 ## 4. 五条架构红线（防返工锚点）
 
-1. **全链路 `asyncio`**：所有 HTTP 流、TUI、子进程（`Bash`）、MCP、SubAgent、Team 全部异步化，禁止同步阻塞 I/O。
-2. **Engine / UI 严格解耦**：`llm/`、`session/`、`tools/`、`core/`、`security/`、`mcp/`、`skills/`、`hooks/`、`multiagent/` **绝不允许** import `ui/` 或 `textual`；核心层仅向上产出类型化异步事件流（`AsyncIterator[StreamEvent | AgentEvent]`）或接收显式回调协议。
-3. **无全局运行时状态**：核心与工具严禁隐式使用 `os.getcwd()` 或全局可变单例，一律显式传入 `ToolContext(cwd=...)` / `RuntimeContext` / `config` / `client` / `session`，保障 `v13.0` SubAgent 与 `v14.0` Git Worktree 并发安全。
-4. **协议翻译锁死在 `llm/` 内**：上层只认统一的 `Message`、`ContentBlock`、`StreamEvent`、`TokenUsage` 和中性工具 Schema（`{"name", "description", "input_schema"}`）；Anthropic 与 OpenAI 的线缆差异（如 OpenAI `function` 包装、`role="tool"` 展开、`delta.tool_calls` 拼装）不得外泄。
-5. **中间件扩展点 + 离线确定性 TDD**：
-   - 权限（`v6.0`）、输出截断（`v8.0`）、Hook（`v12.0`）通过 `ToolMiddleware` 与引擎生命周期钩子无侵入接入；
-   - 全部单测与集成测试离线零费用运行：`httpx.MockTransport` + `FakeLLMClient` + pytest `tmp_path` + Textual `Pilot`；统一使用 `uv run pytest` 和 `uv run ruff check src tests`（兼容 Git Worktree）。
+1. **全链路 `asyncio`**：所有 HTTP 流、TUI、子进程（`Bash`/Hook/Git）、MCP、SubAgent、Team 全部异步化；阻塞型磁盘/YAML 操作统一经 `asyncio.to_thread` 或 `_disk.finish_io` 卸载，严禁在事件循环中调用同步网络 I/O（`requests`、同步 `httpx.Client`）或阻塞子进程。
+2. **Engine / UI 严格解耦与单向分层**（由 [`tests/core/test_boundaries.py`](./tests/core/test_boundaries.py) AST 单测自动守护）：
+   - 全部 11 个非 UI 包（`llm/`、`session/`、`tools/`、`core/`、`security/`、`mcp/`、`memory/`、`commands/`、`skills/`、`hooks/`、`multiagent/`，以及未来新增核心/Worktree 包）**绝不允许** `import` `ui/` 或 `textual`；
+   - 反向亦然：`ui/` **绝不允许**直接 `import` `llm/`（`LLMClient`/`StreamEvent`/`StreamTurnAccumulator`），仅消费 `AgentLoop` 产出的类型化异步事件流（`AsyncIterator[AgentEvent]`）与 `commands/`（`UIController` 协议）；
+   - 核心层内部遵守单向依赖：`tools/` ↛ `security/`/`core/`，`security/` ↛ `llm/`/`core/`，`session/` ↛ `core/`/`memory/`，`commands/`/`skills/`/`hooks/`/`multiagent/` ↛ `llm/`，`multiagent/` ↛ `core.agent_loop`（经 `ChildAgentRunner` 依赖反转）。
+3. **无全局运行时状态 & 严禁 `os.chdir()`**：核心、工具、安全与 Worktree 逻辑严禁使用模块级全局可变单例、`os.chdir()` 或隐式 `os.getcwd()`/`Path.cwd()`；仅 `cli.py` 在启动时读取一次 `Path.cwd()`，其余全链路显式传入 `cwd` / `ToolContext` / 配置与管理器实例，确保 `v13.0` SubAgent、`v14.0` Git Worktree 与 `v15.0` Agent Team 并发安全。
+4. **协议翻译锁死在 `llm/` 内**：上层只认统一的 `Message`、`ContentBlock`、`StreamEvent`、`TokenUsage` 和中性工具 Schema（`{"name", "description", "input_schema"}`）；Anthropic 与 OpenAI 的线缆差异（`function` 包装、`role="tool"` 展开、`delta.tool_calls` 拼装、`cache_control` vs `cached_tokens`、`prompt_too_long` 错误归一化）不得外泄。
+5. **协议扩展点 + 离线确定性 TDD**：
+   - 权限（`ToolMiddleware` / `CommandWrapper`）、动态提示（`ReminderProvider`）、压缩恢复（`PostCompactAttachmentProvider`）、Hook 代理（`AgentHookRunner`）、子循环执行（`ChildAgentRunner`）与 UI 解耦（`UIController`）一律通过显式 `Protocol` 无侵入接入；
+   - 全部单测与集成测试离线零费用运行：`httpx.MockTransport` + `FakeLLMClient` + pytest `tmp_path`（绝不触碰真实 `~/.treejcode`）+ Textual `Pilot`；统一使用 `uv run pytest`、`uv run ruff check src tests`、`uv run ruff format --check src tests`（兼容 Git Worktree）。
 
 ---
 
-## 5. 技术栈与常用命令
+## 5. 技术栈、配置约定与常用命令
 
-- **环境**：Python >= 3.12（WSL Python 3.14）、`uv` + `pyproject.toml` + `uv.lock`
-- **核心库**：`httpx`（手写 SSE，禁止引入 `anthropic`/`openai` 官方 SDK）、`pydantic` v2、`python-dotenv`、`textual`
+- **环境**：Python >= 3.12（WSL 当前运行 Python 3.14）、`uv` + `pyproject.toml` + `uv.lock`
+- **运行时依赖**：`httpx`（手写 SSE，禁止引入 `anthropic`/`openai` 官方 SDK）、`pydantic` v2、`python-dotenv`、`pyyaml`、`textual`
 - **质量工具**：`pytest`、`pytest-asyncio`、`ruff`
+- **规范配置约定**：
+  - 配置目录：项目级 `.treejcode/`，用户全局 `~/.treejcode/`（可由 `TREEJCODE_GLOBAL_CONFIG_DIR` 覆盖）
+  - 配置文件：权限 JSON（`permissions.json`、`permissions.local.json`）；MCP & Hook YAML（`config.yaml`、`config.local.yaml`）；指令栈（`~/.treejcode/TREEJCODE.md` → `AGENTS.md` → `TREEJCODE.md` → `TREEJCODE.local.md`）
+  - 数据子目录：`.treejcode/sessions/`、`.treejcode/memory/`、`.treejcode/skills/`、`.treejcode/agents/`
+  - 敏感路径分级：`HARD_SENSITIVE_NAMES`（`config[.local].{json,yaml,yml}`、`permissions[.local].{json,yaml}`）硬拒绝写入；`PROTECTED_DIR_NAMES`（`skills/`、`agents/`）写入强制人工确认且 `bwrap` 只读钉死
 - **常用命令**：
   ```bash
   uv sync
   uv run pytest
   uv run ruff check src tests
-  uv run treejcode
+  uv run ruff format --check src tests
+  uv run treejcode                         # 支持 --sessions / --resume [ID] / --no-session / --no-hooks
   ```
 
 ---
 
-## 6. 当前已落地核心接口速查（截至 `v3.0`，commit `c9e39a4`）
+## 6. 当前已落地核心接口速查（截至 `v13.0`，commit `af8d35b`，分支 `v13-subagents`）
 
-> 供下一章（`v4.0` ReAct Agent Loop）直接对接使用，避免重复翻找代码。
+> 供后续章节（`v14.0` Git Worktree、`v15.0` Agent Team）直接对接使用，避免重复翻找代码。
 
-### 6.1 配置（`src/treejcode/config.py`）
-- `LLMConfig`：`provider` (`anthropic`/`openai`)、`model`、`base_url`、`api_key`、`max_tokens`、`thinking_enabled`、`thinking_budget`、`system_prompt`、`connect_timeout_seconds` (10s)、`read_timeout_seconds` (120s)、`write_timeout_seconds` (30s)、`pool_timeout_seconds` (10s)
-- `AppConfig.from_env()`：从 `.env` 与环境变量加载（不污染进程环境）
+### 6.1 配置与入口（`config.py`、`cli.py`、`_disk.py`）
+- `AppConfig`：聚合 10 个子配置 —— `llm: LLMConfig`、`agent: AgentConfig`、`security: SecurityConfig`、`mcp: MCPSettings`、`compaction: CompactionConfig`、`session: SessionConfig`、`memory: MemoryConfig`、`skills: SkillConfig`、`hooks: HookConfig`、`subagents: SubAgentConfig`；`AppConfig.from_env()` 读取 `.env` + 环境变量（不污染 `os.environ`），并自动对齐 `mcp.context_window_tokens` 与 `llm.context_window_tokens`。
+- `cli.py`：`main(argv=None)` 解析 `--sessions` / `--resume [SESSION_ID]` / `--no-session` / `--no-hooks`，仅此处调用一次 `Path.cwd()`，装配 `LLMClient`、`OsSandbox`、`SessionManager`、`MemoryStore`/`MemoryCoordinator`、`ToolRegistry`、`MCPManager`、`AgentLoop` 与 `TreeJCodeApp`。
+- `_disk.py`：`check_directory(cwd, directory)`、`is_private_file(path)`、`check_open_file(fd)`、`async finish_io(operation)`（抗取消保护原子写盘）。
 
-### 6.2 会话模型与管理器（`src/treejcode/session/`）
-- `ContentBlock`：`TextBlock` | `ThinkingBlock(thinking, signature)` | `ToolUseBlock(id, name, input)` | `ToolResultBlock(tool_use_id, content, is_error)`
-- `Message(role, content)`：工厂 `user_text()` / `assistant_text()` / `tool_results()`；辅助 `tool_uses()` / `text_content()` / `thinking_content()`
-- `ConversationManager`：`messages`、`last_usage`、`total_usage`、`begin_user_turn()`、`commit_assistant_turn()`、`add_tool_results()`（强校验 1 对 1 `tool_use_id` 配对）、`abort_pending_turn()`、`clear()`
-- `StreamTurnAccumulator`：`consume(event)`、`blocks`、`usage`、`stop_reason`
+### 6.2 LLM 与会话层（`llm/`、`session/`）
+- `LLMClient` 协议：`stream_chat(*, system_prompt, messages, tools=None, max_tokens=None, model=None) -> AsyncIterator[StreamEvent]` + `aclose()`；`create_llm_client(config, *, http_client=None)`；测试替身 `FakeLLMClient`（`FakeRequest` 记录全部调用参数）。
+- `StreamEvent`：`ThinkingDeltaEvent` | `ThinkingSignatureEvent` | `TextDeltaEvent` | `ToolUseEvent(id, name, input, block_index)` | `UsageEvent(usage)` | `MessageDoneEvent(stop_reason)` | `ErrorEvent(message, status_code, error_code)`（`error_code: Literal["prompt_too_long"] | None`）。
+- `ContentBlock` & `Message`：`TextBlock` | `ThinkingBlock(thinking, signature, is_partial)` | `ToolUseBlock` | `ToolResultBlock`；`TokenUsage` 含 `input_tokens`、`output_tokens`、`cache_read_input_tokens`、`cache_creation_input_tokens` 及 `context_tokens` 属性。
+- `ConversationManager`：`messages`、`last_usage`、`total_usage`、`has_pending_user_turn`、`begin_user_turn()`、`add_tool_results()`（强校验 1:1 `tool_use_id`）、`commit_assistant_turn()`、`abort_pending_turn()`、`record_usage()`、`replace_messages()`、`restore_messages()`、`clear()`。
+- 会话持久化：`SessionManager(cwd, security_config, session_config)` 读写 `<cwd>/.treejcode/sessions/<YYYYMMDD-HHMMSS-xxxx>.jsonl`（`create_session`/`resume_session`/`list_sessions`/`delete_session`/`cleanup_expired`）；`repair_message_chain()` 负责崩溃链路修复（不改写原 JSONL）。
 
-### 6.3 LLM 流式协议（`src/treejcode/llm/`）
-- `StreamEvent`：`ThinkingDeltaEvent` | `ThinkingSignatureEvent` | `TextDeltaEvent` | `ToolUseEvent(id, name, input, block_index)` | `UsageEvent` | `MessageDoneEvent(stop_reason)` | `ErrorEvent(message, status_code)`
-- `LLMClient.stream_chat(*, system_prompt, messages, tools=None) -> AsyncIterator[StreamEvent]` + `aclose()`
-- 工厂：`create_llm_client(config, *, http_client=None)`；测试替身：`FakeLLMClient`（`FakeRequest` 记录 `system_prompt`/`messages`/`tools`）
+### 6.3 工具与安全层（`tools/`、`security/`）
+- `ToolContext(cwd: Path, command_wrapper=None, search_root=None, single_link_only=False)`、`CommandWrapper(Protocol).prepare(command, cwd) -> PreparedCommand`、`ToolResult(content, is_error=False, metadata={})`、`ToolMiddleware`。
+- `ToolRegistry`：`register()`、`get()`、`enable()`/`disable()`、`list_tools()`、`get_schemas()`、`add_middleware()`、`scoped(allowed)`（共享底层无状态工具与中间件，隔离可见集——供 Skill/SubAgent 复用）、`async execute(name, params, ctx)`。
+- 内置工具：`setup_default_tools(registry, ..., bash_command_wrapper=sandbox)` 注册 `ReadFile`、`WriteFile`、`EditFile`、`Bash`、`Glob`、`Grep`；按功能动态注册 `ToolSearch`（`v7`）、`LoadSkill`（`v11`）、`Agent` / `TaskOutput`（`v13`）。
+- `security/`：
+  - `PermissionMode = Literal["default", "acceptEdits", "plan", "dontAsk", "bypassPermissions"]`；`SandboxMode = Literal["auto_allow", "enabled", "off"]`。
+  - `RuleStore(cwd, config)`（加载全局/项目/本地 `permissions*.json`，`deny > ask > allow`，文件锁原子写入 `add_local_allow()`）。
+  - `PermissionEngine` 按 L0（`sensitive_path`）→ L1（`blacklist`）→ L2（`path_sandbox`，含 `allowed_roots` 与 `read_only_roots`）→ L3（`rule`）→ L4（`mode` + `os_sandbox_auto_allow`，`dontAsk` 下 `ask → deny`）裁决；`PermissionMiddleware` 负责串行审批与 TOCTOU 重检。
+  - `OsSandbox(config)` 实现 `CommandWrapper`，基于 Linux `bwrap` + cBPF `seccomp` 隔离 `Bash`（**每次 `prepare(command, cwd)` 按传入 `cwd` 动态计算绑定挂载**，不可用时安全降级）。
 
-### 6.4 工具层（`src/treejcode/tools/`）
-- `ToolContext(cwd: Path)`、`ToolResult(content, is_error=False, metadata={})`、`ToolCategory = Literal["read", "write", "command"]`
-- `Tool` 协议 & `BaseTool`：`name`、`description`、`input_schema`、`category`、`is_concurrency_safe`（默认 `category == "read"`）、`to_schema()`、`async execute(params, ctx)`
-- `ToolMiddleware`：`async (tool, params, ctx, call_next) -> ToolResult`
-- `ToolRegistry`：`register()`、`get()`、`enable()`/`disable()`、`is_enabled()`、`list_tools()`、`get_schemas()`、`add_middleware()`、`async execute(name, params, ctx)`（统一做未知/禁用拦截 + Schema 校验 + 异常转 `is_error=True`）
-- 内置 6 工具工厂：`setup_default_tools(registry, *, allow_write=True, allow_bash=True, bash_timeout_ms=120_000)` → `ReadFile`、`WriteFile`、`EditFile`、`Bash`、`Glob`、`Grep`
+### 6.4 核心引擎、提示词与压缩（`core/`、`core/prompt/`、`core/compaction/`）
+- `AgentLoop`：核心编排器，同时实现 `ChildAgentRunner`（`run_spec()`）：
+  - 执行入口：`run(user_message, *, cancel_event=None, initial_inline_skill=None, use_pending_turn=False) -> AsyncGenerator[AgentEvent, None]`、`run_skill()`、`compact()`、`emit_startup()`、`initialize_session()`、`init_sandbox()`、`init_mcp()`、`init_skills()`、`reload_hooks()`、`aclose()`；
+  - 16 种 `AgentEvent`（涵盖流式文本/思考、工具起止、权限审批、用量、压缩起止/失败、记忆更新、会话通知、Hook 告警、SubAgent 状态、循环结束）；`get_status_snapshot() -> AgentStatusSnapshot`；
+  - 子循环构造参数支持 `query_source`、`subagent_depth`、`verbatim_system_prompt`、`fixed_tool_schemas`、`model_override`、`static_allowed_tools`、`read_only_roots`、`on_background_event`、`enable_skills/hooks/subagents`。
+- `core/prompt/`：`SystemPromptBuilder`（7 段静态提示）、`collect_environment(cwd)`（`EnvironmentContext`）、`PromptPipeline`（`with_provider()`、`assemble()`，自动调用 `repair_message_chain(..., for_request=True)` 并向首/末 `user` 消息无侵入注入 `<system-reminder>`）。
+- `core/compaction/`：`spill_single_result()` / `enforce_turn_result_budget()`（`<tmpdir>/treejcode/tool-results/`）、`ContextTokenTracker`、`ContextCompactor`（自动/强制/紧急/手动压缩 + `pre_compact` 钩子 + 3 次熔断）、`PostCompactAttachmentProvider`（内置 `RecentFilesAttachmentProvider` 与 `v11` `SkillAttachmentProvider`）。
 
-### 6.5 当前与下一章（`v4.0`）的明确衔接点
-- **`v3.0` 故意未在 `cli.py` 和 `ui/app.py` 暴露工具给模型**（纯工具层，避免写临时单步胶水代码）。
-- **`v4.0`（ReAct Agent Loop）** 需要新建 `src/treejcode/core/`（`AgentLoop`、`AgentEvent`、三层终止防护、按 `is_concurrency_safe` 分批并行/串行执行工具），并将 `TreeJCodeApp` 从直接消费 `LLMClient.stream_chat` 升级为消费 `AgentLoop` 的 `AgentEvent` 流，同时在 `cli.py` 注入 `ToolRegistry` + `ToolContext(cwd=Path.cwd())`。
+### 6.5 生态、记忆、命令、技能与钩子（`mcp/`、`memory/`、`commands/`、`skills/`、`hooks/`）
+- **`mcp/`**：`MCPManager(cwd, security_config, settings)` 管理 `StdioTransport` + `MCPClient`（协议 `2025-03-26`）+ `MCPToolWrapper` + `DeferredToolController`（超 10% 上下文窗口自动切 `client_deferred` 并注册 `ToolSearch`）。
+- **`memory/`**：`load_instructions()`（4 层指令文件 + `@include` 深度≤5）；`MemoryStore(cwd, security_config, config)` 管理 `<cwd>/.treejcode/memory/` 与 `MEMORY.md` 索引；`MemoryCoordinator` 驱动回合后提取（`MemoryExtractor`）与后台文件锁整合（`MemoryConsolidator` + `create_jailed_registry()`）。
+- **`commands/`**：`CommandRegistry`（`RLock` 线程安全）、`parse_command()`、`CommandDispatcher`、`UIController` 协议；`create_default_registry()` 注册 13 个内置命令（`/help`、`/status`、`/compact`、`/clear`、`/plan`、`/permission`、`/sandbox`、`/session`、`/resume`、`/memory`、`/skills`、`/hooks`、`/agents`）。
+- **`skills/`**：`SkillManager`（`project > user > builtin` 发现）、`LoadSkillTool`、`SkillReminderProvider`、`SkillAttachmentProvider`、`sync_skill_commands()`；3 个内置 Skill（`commit`、`review`、`skill-creator`）。
+- **`hooks/`**：`HookEngine(cwd, security_config, hook_config, agent_runner=...)` 支持 11 事件、4 执行器（`command`/`prompt`/`http`/`agent`）、`fork_for_subagent()`（共享不可变定义与 `http_client`，隔离 `_once_state` 与 `HookReminderProvider`，仅跑工具级事件）。
+
+### 6.6 多 Agent 底座（`multiagent/`，`v13.0`）
+- 数据模型：`QuerySource`（`"main" | "subagent" | "fork" | "hook_agent"`）、`AgentDefinition`、`SubAgentSpawnSpec`、`SubAgentOutcome`、`SubAgentRunRecord`、`TaskNotification`、`ForkParentSnapshot`。
+- `SubAgentManager(cwd, security_config, config, runner, *, on_event=None, on_usage=None)`：3 级发现（`project > user > builtin`）、6 层工具过滤漏斗、前台/后台任务托管（上限 `max_background_tasks=8`）、`get_task_output()`（含通知去重）、`cancel_all()` / `aclose()`。
+- 执行与工具：`ChildAgentRunner` 协议、`run_child_loop_to_completion()`、`SubAgentHookRunner`（实现 `v12` `AgentHookRunner`）；`AgentTool`（`category="read"`, `is_concurrency_safe=True`）与 `TaskOutputTool`；`SubAgentReminderProvider`；4 内置专家（`Explore`、`Plan`、`general-purpose`、可选 `Verification`）。
+
+### 6.7 当前与后续章节（`v14.0` / `v15.0`）的明确衔接点
+- **`v14.0`（Git Worktree 并行隔离）直接衔接点**：
+  1. **已预留的 `isolation` 守卫**：`multiagent/tool.py`（`AgentTool` Schema 已含 `isolation` 参数）、`multiagent/parser.py`（Frontmatter `isolation` 校验）与 `multiagent/filters.py`（`validate_agent_invocation` 拒绝非空 `isolation`）均已显式占位，待 `v14.0` 正式接入 `"worktree"`。
+  2. **子循环独立 `cwd` 装配**：当前 `AgentLoop._spawn_child_loop(spec)` 复用父循环的 `self._tool_context`、`self._environment` 及 `self._hook_engine.fork_for_subagent()`（均绑定父 `cwd`）。`v14.0` 需为 `SubAgentSpawnSpec` 扩展工作目录/隔离字段，在子循环中传入独立 `ToolContext(cwd=worktree_path)`、按新 `cwd` 采集 `EnvironmentContext` 与重建 `RuleStore`/`PermissionEngine`（`OsSandbox.prepare(command, cwd)` 已天然按传入 `cwd` 动态挂载），并向任务提示词注入 Worktree 路径映射上下文通知。
+  3. **零 `os.chdir()` 与本地配置映射**：严守红线 3（绝不使用 `os.chdir()`，注意 `文档/ch14.md` 伪代码中 `exitWorktree` 残留的 `changeDirectory` 在实现时必须摒弃）；创建后本地配置复制需将原文的 `settings.local.json` 映射为 `treeJcode` 真实本地文件（`.treejcode/permissions.local.json`、`.treejcode/config.local.yaml`、`TREEJCODE.local.md`），且 `.treejcode/worktree_session.json` 恢复需与 `v9.0` `--resume` 协同。
+  4. **独立 Worktree 生命周期与命令**：除 SubAgent `isolation: "worktree"` 与自动清理外，还需覆盖手动 `/worktree` 命令（接入 `CommandRegistry`）及基于命名模式 + 3 层 Fail-Closed 校验的过期临时 Worktree 清理。
+- **`v15.0`（多 Agent 团队协作）衔接点**：
+  - 复用 `v13.0` `ChildAgentRunner` / `SubAgentManager` / `ToolRegistry.scoped()` / `PromptPipeline.with_provider()` / `on_background_event` 与 `v14.0` `WorktreeManager`（`team/member` Slug 映射）；新增团队生命周期工具、共享任务 DAG、结构化 `SendMessage` 通信、`Coordinator Mode` 工具收敛与多执行后端。
 
 ---
 
 ## 7. 新开章节对话的通用模板
 
 ### 7.1 架构设计与 Spec 蒸馏（新开 Antigravity 对话）
-把 `<N>` 替换为当前章节号（如 `4`、`5` … `15`）直接发送：
+把 `<N>` 替换为当前章节号（如 `14`、`15`）直接发送：
 
 ```text
 请先阅读项目根目录的 `ARCHITECTURE.md` 和 `AGENTS.md`，再看 `coding agent/文档/ch<N>.md` 和 `coding agent/笔记/ch<N>.md`。
@@ -148,6 +191,6 @@ Spec 定稿并提交后，把 `<N>` 和 `<slug>` 替换为对应文件发送：
 将 `docs/specs/v<N>.0-<slug>.md` 视为已经批准的最终设计文档（approved design spec）。
 请跳过 `brainstorming`，直接从 `writing-plans` 开始，严格按照 TDD 方式实现 v<N>.0（所有测试必须离线可重复）。
 严格遵守 `Non-Goals` 与 `AGENTS.md` 中的架构红线。
-完成前必须运行 `uv run pytest` 和 `uv run ruff check src tests`，确保历史回归测试与本版本验收标准全部通过。
+完成前必须运行 `uv run pytest`、`uv run ruff check src tests` 和 `uv run ruff format --check src tests`，确保历史回归测试与本版本验收标准全部通过，并在合入后按 `AGENTS.md` 更新 `ARCHITECTURE.md`。
 请全程用中文与我沟通进度和总结。
 ```
