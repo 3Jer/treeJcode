@@ -243,3 +243,96 @@ async def test_esc_wait(tmp_path):
                 cancel.set()
     assert event.finish_reason == "cancelled"
     await loop.aclose()
+
+
+async def test_cancel_during_checkout_is_drained(git_repo, monkeypatch):
+    from treejcode.config import SecurityConfig
+    from treejcode.worktree import WorktreeManager
+
+    root, _ = git_repo
+    manager = WorktreeManager(root, SecurityConfig(global_config_dir=root.parent / "global"))
+    allocated = asyncio.Event()
+    release = asyncio.Event()
+    original = manager.create_team_worktree
+
+    async def allocate(*args, **kwargs):
+        wt = await original(*args, **kwargs)
+        allocated.set()
+        await release.wait()
+        return wt
+
+    monkeypatch.setattr(manager, "create_team_worktree", allocate)
+    loop = create(root, FakeLLMClient(), worktree_manager=manager)
+    await invoke(loop, "TeamCreate", name="demo")
+    spawn = asyncio.create_task(
+        invoke(loop, "TeamSpawn", name="alice", prompt="go", isolation="worktree")
+    )
+    await asyncio.wait_for(allocated.wait(), 3)
+    spawn.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await spawn
+    assert not await manager.list_worktrees()
+    assert not loop.team_manager.members
+    await loop.aclose()
+
+
+async def test_entering_plan_restricts_existing_members(tmp_path):
+    client = FakeLLMClient(
+        [answer("ready"), calls(("WriteFile", dict(path="ordinary", content="bad"))), answer("no")]
+    )
+    loop = create(tmp_path, client)
+    await loop.add_local_allow_rule("WriteFile(*)")
+    await invoke(loop, "TeamCreate", name="demo")
+    await invoke(loop, "TeamSpawn", name="a", prompt="go")
+    await loop.team_manager.wait(timeout_seconds=2)
+    loop.enter_plan_mode()
+    await invoke(loop, "SendMessage", to="a", message="next")
+    result = await loop.team_manager.wait(timeout_seconds=2)
+    assert result.messages[0].kind == "idle_notice"
+    assert not (tmp_path / "ordinary").exists()
+    assert not {"WriteFile", "Bash"} & {t["name"] for t in client.requests[1].tools}
+    await loop.aclose()
+
+
+async def test_wait_has_own_timeout(tmp_path):
+    from treejcode.config import AgentConfig
+
+    started = asyncio.Event()
+
+    async def hold():
+        started.set()
+        await asyncio.Event().wait()
+        yield
+
+    loop = create(
+        tmp_path,
+        FakeLLMClient([hold(), calls(("TeamWait", {"timeout_seconds": 0.1})), answer("done")]),
+        config=AgentConfig(tool_timeout_seconds=0.01),
+    )
+    await invoke(loop, "TeamCreate", name="demo")
+    await invoke(loop, "TeamSpawn", name="a", prompt="go")
+    await asyncio.wait_for(started.wait(), 2)
+    events = await collect(loop)
+    result = next(e for e in events if e.type == "tool_result")
+    assert not result.is_error and '"timed_out": true' in result.content
+    await loop.aclose()
+
+
+async def test_teardown_keeps_checkout_on_io_error(git_repo, monkeypatch):
+    root, _ = git_repo
+    loop = create(root, FakeLLMClient([answer("done")]))
+    await invoke(loop, "TeamCreate", name="demo")
+    spawn = await invoke(loop, "TeamSpawn", name="alice", prompt="go", isolation="worktree")
+    path = Path(spawn.metadata["worktree_path"])
+    await loop.team_manager.wait(timeout_seconds=2)
+
+    async def unavailable(*args, **kwargs):
+        raise OSError("git unavailable")
+
+    monkeypatch.setattr(loop._worktree_manager, "auto_cleanup", unavailable)
+    report = await loop.disband_team()
+    assert str(path) in report and path.exists() and "git unavailable" in report
+    assert not loop.team_manager.members
+    await loop.remove_worktree(spawn.metadata["worktree_name"])
+    await loop.aclose()

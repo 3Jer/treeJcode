@@ -2,15 +2,15 @@
 
 import asyncio
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, replace
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import get_args
 
-from treejcode._disk import check_directory, finish_io
+from treejcode._disk import finish_io
 
 from .models import TeamError, TeamTask, TeamTaskStatus, now_ms
+from .storage import replace_snapshot
 
 
 class _Unset: ...
@@ -21,13 +21,23 @@ UNSET = _Unset()
 
 class SharedTaskBoard:
     def __init__(
-        self, storage_path: Path | None, *, max_tasks: int = 50, anchor: Path | None = None
+        self,
+        storage_path: Path | None,
+        *,
+        max_tasks: int = 50,
+        anchor: Path | None = None,
+        owner_active: Callable[[str], bool] | None = None,
     ) -> None:
+        self._owner_active = owner_active
         self._path = storage_path
         self._anchor = anchor
         self._limit = max_tasks
         self._tasks: dict[str, TeamTask] = {}
         self._lock = asyncio.Lock()
+
+    def _validate_owner(self, owner: str | None) -> None:
+        if owner is not None and self._owner_active and not self._owner_active(owner):
+            raise TeamError(f"Unknown or stopped owner: {owner}")
 
     def get_task(self, task_id: str) -> TeamTask:
         if task_id not in self._tasks:
@@ -56,20 +66,13 @@ class SharedTaskBoard:
         tasks = self._tasks | changes
         path = self._path
 
-        def write() -> None:
-            if self._anchor:
-                check_directory(self._anchor, path.parent)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", delete=False) as f:
-                tmp = Path(f.name)
-                try:
-                    json.dump([asdict(t) for t in tasks.values()], f)
-                    f.close()
-                    tmp.replace(path)
-                finally:
-                    tmp.unlink(missing_ok=True)
+        if path is not None:
 
-        if path:
+            def write() -> None:
+                replace_snapshot(
+                    path, self._anchor, json.dumps([asdict(t) for t in tasks.values()])
+                )
+
             try:
                 await finish_io(write)
             except OSError as exc:
@@ -94,6 +97,7 @@ class SharedTaskBoard:
                 raise TeamError("Team task limit reached")
             if not title.strip():
                 raise TeamError("Task title required")
+            self._validate_owner(owner)
             if owner is not None and valid_owners is not None and owner not in valid_owners:
                 raise TeamError(f"Unknown owner: {owner}")
             deps = tuple(dict.fromkeys(blocked_by))
@@ -163,6 +167,8 @@ class SharedTaskBoard:
                 result_summary=task.result_summary if result_summary is None else result_summary,
                 updated_at_ms=now_ms(),
             )
+            if owner is not UNSET or updated.status == "in_progress":
+                self._validate_owner(updated.owner)
             await self._publish({task_id: updated})
             return updated
 

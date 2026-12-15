@@ -3,15 +3,15 @@
 import asyncio
 import contextlib
 import json
-import os
 from collections.abc import Collection
 from dataclasses import asdict
 from pathlib import Path
 from uuid import uuid4
 
-from treejcode._disk import check_directory, check_open_file, finish_io
+from treejcode._disk import finish_io
 
 from .models import MessageKind, TeamError, TeamMessage, now_ms
+from .storage import append_log
 
 
 class TeamMessageBus:
@@ -50,20 +50,11 @@ class TeamMessageBus:
         path = self._path
         if path is None:
             return
-        if self._anchor:
-            check_directory(self._anchor, path.parent)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        flags = (
-            os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
-        )
-        with os.fdopen(os.open(path, flags, 0o600), "a", encoding="utf-8") as f:
-            check_open_file(f.fileno())
-            for message in messages:
-                f.write(json.dumps(asdict(message)) + "\n")
+        append_log(path, self._anchor, "".join(json.dumps(asdict(m)) + "\n" for m in messages))
 
-    async def send(
+    def deliver(
         self, sender: str, recipient: str, content: str, *, kind: MessageKind = "message"
-    ) -> None:
+    ) -> list[TeamMessage]:
         if not content.strip() or (kind == "message" and len(content) > self._limit):
             raise TeamError(f"Message must contain 1 to {self._limit} characters")
         if sender == recipient:
@@ -86,6 +77,14 @@ class TeamMessageBus:
             self._queues[target].append(message)
             self._wake_events.get(target, self._lead_event).set()
             messages.append(message)
+        return messages
+
+    async def send(
+        self, sender: str, recipient: str, content: str, *, kind: MessageKind = "message"
+    ) -> None:
+        await self.audit(self.deliver(sender, recipient, content, kind=kind))
+
+    async def audit(self, messages: list[TeamMessage]) -> None:
         if self._path:
             async with self._lock:
                 with contextlib.suppress(OSError):

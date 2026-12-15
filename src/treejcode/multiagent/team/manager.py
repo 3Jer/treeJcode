@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -10,7 +11,7 @@ from treejcode.core.events import TeamEvent, TeamEventKind
 from treejcode.security.models import PermissionMode
 from treejcode.session.models import TokenUsage
 from treejcode.tools import Tool
-from treejcode.worktree import Worktree, WorktreeError, WorktreeManager
+from treejcode.worktree import Worktree, WorktreeCleanupResult, WorktreeError, WorktreeManager
 from treejcode.worktree.notice import build_worktree_notice
 
 from ..builtins import get_builtin_agents
@@ -63,6 +64,7 @@ class TeamManager:
         self._sessions: dict[str, TeammateSession] = {}
         self._preserved: list[tuple[str, str, str]] = []
         self._lock = asyncio.Lock()
+        self._retiring: set[asyncio.Task[str]] = set()
         self.bus = TeamMessageBus(None)
         self.board = SharedTaskBoard(None)
         self.lead_reminder_provider = LeadTeamReminderProvider(
@@ -93,18 +95,23 @@ class TeamManager:
         self.bus.lead_event.set()
         if self.on_event and self.info:
             done, total = self.board.counts()
-            self.on_event(
-                TeamEvent(
-                    team_name=self.info.name,
-                    kind=kind,
-                    member_name=member_name,
-                    message=message,
-                    working_count=self.working_count,
-                    idle_count=len(self.members) - self.working_count,
-                    tasks_done=done,
-                    tasks_total=total,
-                )
+            event = TeamEvent(
+                team_name=self.info.name,
+                kind=kind,
+                member_name=member_name,
+                message=message,
+                working_count=self.working_count,
+                idle_count=len(self.members) - self.working_count,
+                tasks_done=done,
+                tasks_total=total,
             )
+            try:
+                self.on_event(event)
+            except Exception:
+                logging.getLogger(__name__).exception("Team event listener failed")
+
+    def _owner_active(self, name: str) -> bool:
+        return name == "lead" or (name in self._sessions and self._sessions[name].active)
 
     def require_team(self) -> TeamInfo:
         if not self.info:
@@ -118,7 +125,10 @@ class TeamManager:
             name = validate_team_name(name)
             root = self._directory / name
             board = SharedTaskBoard(
-                root / "tasks.json", max_tasks=self.config.max_tasks, anchor=self.anchor
+                root / "tasks.json",
+                max_tasks=self.config.max_tasks,
+                anchor=self.anchor,
+                owner_active=self._owner_active,
             )
             await board.initialize()
             self.board = board
@@ -195,7 +205,17 @@ class TeamManager:
                 if not self.worktrees:
                     raise TeamError("Worktree unavailable")
                 try:
-                    wt = await self.worktrees.create_team_worktree(team.name, name)
+                    allocation = asyncio.create_task(
+                        self.worktrees.create_team_worktree(team.name, name)
+                    )
+                    try:
+                        await join_tasks(allocation)
+                    except asyncio.CancelledError:
+                        if not allocation.cancelled() and not allocation.exception():
+                            cleanup = asyncio.create_task(self._cleanup(name, allocation.result()))
+                            await join_tasks(cleanup)
+                        raise
+                    wt = allocation.result()
                 except WorktreeError as exc:
                     raise TeamError(str(exc)) from exc
                 info.worktree_name, info.worktree_path, info.worktree_branch = (
@@ -239,9 +259,19 @@ class TeamManager:
                 ):
                     await session.report_limit()
                     raise TeamError(f"{name} reached wake limit. Review or TeamStop.")
-        await self.bus.send(sender, to, message)
-        if to == "lead":
-            self.emit("message_for_lead", sender, message[:200])
+        bus = self.bus
+        if to != "*" and not self._owner_active(to):
+            raise TeamError(f"Unknown or stopped teammate: {to}")
+        messages = bus.deliver(sender, to, message)
+        for item in messages:
+            if item.recipient == "lead":
+                self.emit("message_for_lead", sender, message[:200])
+            else:
+                member = self._sessions[item.recipient].info
+                if member.status == "idle":
+                    member.status = "working"
+                    self.emit("member_working", member.name)
+        await bus.audit(messages)
 
     async def wait(
         self,
@@ -251,11 +281,24 @@ class TeamManager:
         cancel_event: asyncio.Event | None = None,
     ) -> TeamWaitResult:
         self.require_team()
-        if target and target not in self._sessions:
+        if (
+            target is not None
+            and target not in self._sessions
+            and not any(msg.sender == target for msg in self.bus.peek_unread("lead"))
+        ):
             raise TeamError(f"Unknown teammate: {target}")
         if timeout_seconds is not None and not 0.1 <= timeout_seconds <= 300:
             raise TeamError("Invalid timeout")
         bus = self.bus
+
+        def working() -> tuple[str, ...]:
+            return tuple(
+                m.name
+                for m in self.members
+                if m.status == "working" and (not target or m.name == target)
+            )
+
+        initial = working()
         timed_out = False
         try:
             async with (
@@ -267,10 +310,7 @@ class TeamManager:
                     bus.lead_event.clear()
                     if any(not target or m.sender == target for m in bus.peek_unread("lead")):
                         break
-                    if not any(
-                        m.status == "working" and (not target or m.name == target)
-                        for m in self.members
-                    ):
+                    if not initial or working() != initial:
                         break
                     await cancellation.wait(bus.lead_event.wait())
         except RunCancelled as exc:
@@ -290,8 +330,15 @@ class TeamManager:
 
     async def _cleanup(self, name: str, wt: Worktree | None) -> str:
         if wt and self.worktrees:
-            result = await self.worktrees.auto_cleanup(wt.name, base_commit=wt.base_commit)
+            try:
+                result = await self.worktrees.auto_cleanup(wt.name, base_commit=wt.base_commit)
+            except (OSError, WorktreeError) as exc:
+                self.worktrees.release_occupancy(wt.name)
+                result = WorktreeCleanupResult(wt.name, True, wt.path, wt.branch, str(exc))
             if result.kept:
+                if result.path is None and result.branch:
+                    self._preserved.append((name, "", result.branch))
+                    return f" Preserved worktree_branch={result.branch} ({result.reason})"
                 self._preserved.append((name, str(wt.path), wt.branch))
                 return (
                     f" Preserved worktree_path={wt.path} "
@@ -309,16 +356,21 @@ class TeamManager:
         except TeamError as exc:
             error = f"{error} {exc}"
         report += await self._cleanup(name, session.worktree)
+        # Remove identity and deliver the final notice in one event-loop step.
+        # The audit may outlive that identity, but never the owning team.
+        bus = session.bus
+        if error:
+            report = f"{error}. {report}"
+            messages = bus.deliver(name, "lead", report, kind="error_notice")
+        bus.unregister(name)
         self._sessions.pop(name)
-        try:
-            if error:
-                report = f"{error}. {report}"
-                self.emit("member_error", name, report)
-                await self.bus.send(name, "lead", report, kind="error_notice")
-            else:
-                self.emit("member_stopped", name, report)
-        finally:
-            self.bus.unregister(name)
+        self.emit("member_error" if error else "member_stopped", name, report)
+        if error:
+            self._retiring.add(session.task)
+            try:
+                await bus.audit(messages)
+            finally:
+                self._retiring.discard(session.task)
         return report
 
     async def _drain(self, sessions: Sequence[TeammateSession]) -> str:
@@ -338,6 +390,7 @@ class TeamManager:
             if self.working_count and not force:
                 raise TeamError("Teammates still working. Use force to disband.")
             report = await self._drain(self._sessions.values())
+            await join_tasks(*self._retiring)
             self.emit("team_deleted")
             self.info = None
             self.bus = TeamMessageBus(None)

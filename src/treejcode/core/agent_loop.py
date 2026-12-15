@@ -298,6 +298,7 @@ class AgentLoop:
         from treejcode.multiagent.team import TeamManager, team_tools
         from treejcode.multiagent.tool import AgentTool, TaskOutputTool
 
+        self._parent_in_plan: Callable[[], bool] | None = None
         self._query_source = query_source
         self._excluded_team_tools = TEAM_ONLY_TOOLS
         self._subagent_depth = subagent_depth
@@ -564,6 +565,7 @@ class AgentLoop:
             if spec.cwd != self.cwd
             else self._effective_read_only_roots(),
         )
+        child._parent_in_plan = lambda: self.mode == "plan"
         if isinstance(spec.reminder_provider, TeammateReminderProvider):
             child._team_provider = spec.reminder_provider
         child._excluded_team_tools = child._excluded_team_tools.difference(
@@ -774,6 +776,10 @@ class AgentLoop:
             return await self.init_skills(registry), self.skill_warnings()
 
     def _tool_allowed(self, name: str) -> bool:
+        if self._query_source == "teammate" and self.mode == "plan":
+            tool = self._registry.get(name)
+            if tool is None or tool.category != "read":
+                return False
         if name in self._excluded_team_tools:
             return False
         if name in ("Agent", "TaskOutput") and self._subagent_manager is None:
@@ -931,6 +937,8 @@ class AgentLoop:
 
     @property
     def mode(self) -> AgentMode:
+        if self._parent_in_plan and self._parent_in_plan():
+            return "plan"
         return self._config.mode
 
     @property
