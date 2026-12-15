@@ -10,7 +10,7 @@ from treejcode.security.models import PermissionMode
 from treejcode.session.models import Message, TokenUsage
 
 type IsolationMode = Literal["worktree"]
-type QuerySource = Literal["main", "subagent", "fork", "hook_agent"]
+type QuerySource = Literal["main", "subagent", "fork", "hook_agent", "teammate"]
 type AgentSource = Literal["project", "user", "builtin"]
 type SubAgentContextMode = Literal["fresh", "fork"]
 type SubAgentTaskStatus = Literal["running", "completed", "failed", "cancelled"]
