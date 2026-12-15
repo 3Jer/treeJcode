@@ -473,6 +473,7 @@ class TreeJCodeApp(App[None]):
         reply.tools.clear()
 
     def _update_status(self, usage: TokenUsage, state: ChatState) -> None:
+        active = self.agent.active_worktree_session
         self.query_one(StatusBar).set_status(
             usage,
             state,
@@ -481,6 +482,7 @@ class TreeJCodeApp(App[None]):
             context_tokens=self.agent.estimated_context_tokens,
             context_window=self.agent.context_window_tokens,
             compaction_circuit_open=self.agent.compaction_circuit_open,
+            active_worktree=active.worktree_name if active else None,
         )
 
     def action_cancel_turn(self) -> None:
