@@ -38,15 +38,15 @@
 | | `v7.0` | ✅ | MCP 开放工具生态 | JSON-RPC 2.0 MCP Client（**当前仅实现 `StdioTransport`**，Streamable HTTP 预留 `MCPTransport` 协议暂未实现）、YAML 配置（剥离 API Key）、`mcp__<server>__<tool>` 包装、10% 阈值客户端延迟加载（`ToolSearch`） | `文档/ch7.md` | [`v7.0-mcp.md`](./docs/specs/v7.0-mcp.md) |
 | **L3 长程上下文与记忆** | `v8.0` | ✅ | 上下文压缩与 Token 管理 | L0 工具输出 `<tmpdir>` 落盘溢出（`<persisted-output>`，50K/200K）、混合 Token 水位追踪、Anthropic `cache_control` 断点 + 缓存计量、9 段式 Auto/Force/Emergency Compact（3 次失败熔断 + 确定性裁剪）、`PostCompactAttachmentProvider` | `文档/ch8.md` | [`v8.0-compaction.md`](./docs/specs/v8.0-compaction.md) |
 | | `v9.0` | ✅ | 跨会话持久化与分层记忆 | 追加式 JSONL 会话 WAL + 崩溃链路修复（`--sessions`/`--resume`/`--no-session`）、4 层指令栈（`~/.treejcode/TREEJCODE.md` → `AGENTS.md` → `TREEJCODE.md` → `TREEJCODE.local.md` + `@include`）、项目级 `.treejcode/memory/` 4 类自动记忆与 `MEMORY.md`、后台受限 `autoDream` 整合 | `文档/ch9.md` | [`v9.0-memory.md`](./docs/specs/v9.0-memory.md) |
-| **L4 命令与可编程编排** | `v10.0` | ✅ | Slash Command 框架 | 线程安全 `CommandRegistry`、解析器、`CommandDispatcher`、`UIController` 解耦、3 类命令（`local`/`local-ui`/`prompt`）+ 别名 + Tab 补全、首批内置命令（吸收 `/sandbox`、新增 `/resume`、舍弃 `/do`；截至 `v14` 共 14 个内置命令） | `文档/ch10.md` | [`v10.0-commands.md`](./docs/specs/v10.0-commands.md) |
+| **L4 命令与可编程编排** | `v10.0` | ✅ | Slash Command 框架 | 线程安全 `CommandRegistry`、解析器、`CommandDispatcher`、`UIController` 解耦、3 类命令（`local`/`local-ui`/`prompt`）+ 别名 + Tab 补全、首批内置命令（吸收 `/sandbox`、新增 `/resume`、舍弃 `/do`；截至 `v15` 共 15 个内置命令） | `文档/ch10.md` | [`v10.0-commands.md`](./docs/specs/v10.0-commands.md) |
 | | `v11.0` | ✅ | Skill 可复用技能包 | Markdown + YAML Frontmatter SOP、3 级发现（`project > user > builtin`，单文件与目录 Skill）、`LoadSkill` 两阶段披露、`inline`/`fork`（`ForkSkillRunner`）执行、压缩重注入、动态投射 Slash Command + `/skills`、3 内置 Skill（`commit`/`review`/`skill-creator`） | `文档/ch11.md` | [`v11.0-skills.md`](./docs/specs/v11.0-skills.md) |
 | | `v12.0` | ✅ | Hook 生命周期钩子 | 11 个生命周期事件（含 `pre_tool_use` 否决）、扁平条件表达式、`command`/`prompt`/`http` + 可插拔 `agent` 执行器、3 层 YAML 合并与 `id` 覆盖、上下文敏感变量转义、`--no-hooks` 与 `/hooks`（跨工具/安全/引擎协同） | `文档/ch12.md` | [`v12.0-hooks.md`](./docs/specs/v12.0-hooks.md) |
 | **L5 多 Agent 与并行隔离** | `v13.0` | ✅ | SubAgent 子任务分发 | `Agent` + `TaskOutput` 工具、定义式专家（3 级发现 + 6 层漏斗 + 4 内置专家 + 模型别名）与 Fork 式（4 重字节一致 Prompt Cache 保活 + `depth <= 2` 防递归）、Fail-Closed `dontAsk` 模式、`HookEngine.fork_for_subagent()` + `SubAgentHookRunner` 接通 `v12` `agent` Hook、`/agents` | `文档/ch13.md` | [`v13.0-subagents.md`](./docs/specs/v13.0-subagents.md) |
 | | `v14.0` | ✅ | Git Worktree 并行隔离 | 补齐安全层文件系统维度隔离：`WorktreeManager`、Slug 安全校验（`/` → `+`）、无交互 `git worktree` + 快速恢复、创建后设置（本地配置复制/`core.hooksPath`/大目录软链）、无 `chdir` 显式 `cwd` 切换与 `worktree_session.json`（对接 `--resume`）、3 层 Fail-Closed 清理、接通 SubAgent `isolation: "worktree"` 与 `/worktree` | `文档/ch14.md` | [`v14.0-worktree.md`](./docs/specs/v14.0-worktree.md) |
-| | `v15.0` | ⏳ | 多 Agent 团队协作 | 持久网状 Team（`TeamCreate`/`TeamDelete` + `Agent(team_name, name)`）、共享任务 DAG（`TaskCreate`/`TaskUpdate`/`TaskList`/`TaskGet`/`TaskStop`）、`SendMessage` 点对点与结构化协议（`shutdown_*`/`plan_approval_*`/`idle_notification`）、空闲唤醒、多执行后端（`in-process`/`tmux`，`iTerm2` 仅 macOS）、Worktree 合并收拢、`Coordinator Mode`（工具收敛 + 4 阶段工作流） | `文档/ch15.md` | `docs/specs/v15.0-teams.md` |
+| | `v15.0` | ✅ | 多 Agent 团队协作 | 进程内常驻队友、按消息唤醒、共享任务 DAG、九个独立工具、可选 Worktree 隔离、`TeamWait`、`/team` 与 TUI 后台通知 | `文档/ch15.md` | [`v15.0-teams.md`](./docs/specs/v15.0-teams.md) |
 
 > **说明**：
-> - `v2.0`–`v14.0` 已合入本地 `main`（v14 实现提交 `4eb3bac`），离线回归 787 项通过。
+> - `v2.0`–`v15.0` 已合入本地 `main`（v15 实现提交 `d541767`），离线回归 827 项通过。
 > - 跨章刻意延后的非阻塞增强项（如 `v6` macOS/Windows OS 沙箱与 `.env` 读取脱敏、`v7` Streamable HTTP / MCP Resources & Prompts / `/mcp` 命令、`v8` L1 microcompact、`v12` 扩展 Hook 事件等）统一在各章 `问题/chX.md` 以 `🟡`/`⏳` 追踪，不阻塞主线版本推进。
 
 ---
@@ -59,23 +59,24 @@
 src/treejcode/
 ├── __init__.py         # ✅ v2.0: 包版本号
 ├── _disk.py            # ✅ v9.0+: 安全路径检查、普通文件/链接校验、抗取消 finish_io()
-├── cli.py              # ✅ v2.0–v14.0: CLI 入口 (`uv run treejcode`) 与全链路依赖装配
-├── config.py           # ✅ v2.0–v14.0: AppConfig 及 11 个子配置模型 (.env + 环境变量)
+├── cli.py              # ✅ v2.0–v15.0: CLI 入口 (`uv run treejcode`) 与全链路依赖装配
+├── config.py           # ✅ v2.0–v15.0: AppConfig 及 12 个子配置模型 (.env + 环境变量)
 ├── llm/                # ✅ v2.0–v13.0: LLMClient 协议、httpx 手写 SSE、Anthropic/OpenAI 适配、Prompt Cache、FakeLLMClient
 ├── session/            # ✅ v2.0–v13.0: ContentBlock/Message/TokenUsage、ConversationManager、JSONL WAL 持久化与崩溃修复
 ├── tools/              # ✅ v3.0–v13.0: Tool/BaseTool/ToolContext/CommandWrapper/ToolMiddleware、ToolRegistry(scoped)、6 大内置工具
-├── core/               # ✅ v4.0–v14.0: AgentLoop、16 种 AgentEvent、调度器、取消管理、ForkSkillRunner
+├── core/               # ✅ v4.0–v15.0: AgentLoop、17 种 AgentEvent、调度器、取消管理、ForkSkillRunner
 │   ├── prompt/         # ✅ v5.0: 7 段系统提示词、EnvironmentContext、ReminderProvider、PromptPipeline
 │   └── compaction/     # ✅ v8.0: L0 落盘溢出、混合 Token 追踪、9 段式 ContextCompactor、PostCompactAttachmentProvider
 ├── security/           # ✅ v6.0–v14.0: L0–L4 PermissionEngine、PermissionMiddleware、RuleStore、Blacklist、Linux bwrap+seccomp OsSandbox
 ├── mcp/                # ✅ v7.0: MCP JSON-RPC Client、StdioTransport、YAML 加载、MCPToolWrapper、ToolSearch 延迟加载
 ├── memory/             # ✅ v9.0: 4 层指令文件+@include、MemoryStore/MEMORY.md、MemoryExtractor、受限工具牢笼与 autoDream 整合
-├── commands/           # ✅ v10.0–v14.0: CommandRegistry、解析器、CommandDispatcher、UIController 协议与 14 个内置命令 (builtins/)
+├── commands/           # ✅ v10.0–v15.0: CommandRegistry、解析器、CommandDispatcher、UIController 协议与 15 个内置命令 (builtins/)
 ├── skills/             # ✅ v11.0: 3 级 Skill 发现与解析、LoadSkillTool、SkillManager、SkillAttachmentProvider、3 内置 Skill (builtins/)
 ├── hooks/              # ✅ v12.0: 11 事件 HookEngine、条件/变量引擎、4 类执行器、HookReminderProvider、fork_for_subagent()
-├── multiagent/         # ✅ v13.0–v14.0 (⏳ v15.0 扩展): SubAgent 发现/过滤/Fork 保活/后台托管/SubAgentHookRunner/Agent+TaskOutput 工具；v15.0 扩展 Team & Backends
-├── worktree/           # ✅ v14.0: 仓库定位、Slug、异步 Git、创建后设置、会话持久化、提示与 WorktreeManager
-└── ui/                 # ✅ v2.0–v14.0: Textual TUI（纯事件与命令消费者，含审批弹窗、命令补全、状态栏）
+├── multiagent/         # ✅ v13.0–v15.0  专家目录、工具过滤、Fork、后台任务与子循环协议
+│   └── team/           # ✅ v15.0  团队管理、常驻会话、任务板、消息、存储、提醒与九个工具
+├── worktree/           # ✅ v14.0–v15.0  仓库定位、Slug、异步 Git、手动与临时工作区管理
+└── ui/                 # ✅ v2.0–v15.0: Textual TUI（纯事件与命令消费者，含审批弹窗、命令补全、状态栏）
 ```
 
 ---
@@ -86,7 +87,7 @@ src/treejcode/
 2. **Engine / UI 严格解耦与单向分层**（由 [`tests/core/test_boundaries.py`](./tests/core/test_boundaries.py) AST 单测自动守护）：
    - 全部 12 个非 UI 包（`llm/`、`session/`、`tools/`、`core/`、`security/`、`mcp/`、`memory/`、`commands/`、`skills/`、`hooks/`、`multiagent/`、`worktree/`）**绝不允许** `import` `ui/` 或 `textual`；
    - 反向亦然：`ui/` **绝不允许**直接 `import` `llm/`（`LLMClient`/`StreamEvent`/`StreamTurnAccumulator`），仅消费 `AgentLoop` 产出的类型化异步事件流（`AsyncIterator[AgentEvent]`）与 `commands/`（`UIController` 协议）；
-   - 核心层内部遵守单向依赖：`tools/` ↛ `security/`/`core/`，`security/` ↛ `llm/`/`core/`，`session/` ↛ `core/`/`memory/`，`commands/`/`skills/`/`hooks/`/`multiagent/` ↛ `llm/`，`multiagent/` ↛ `core.agent_loop`（经 `ChildAgentRunner` 依赖反转）。`worktree/` 只使用标准库、配置和 `_disk`，不得依赖引擎、编排、提示或 UI 层。
+   - 核心层内部遵守单向依赖：`tools/` ↛ `security/`/`core/`，`security/` ↛ `llm/`/`core/`，`session/` ↛ `core/`/`memory/`，`commands/`/`skills/`/`hooks/`/`multiagent/` ↛ `llm/`，`multiagent/` ↛ `core.agent_loop`（经 `ChildAgentRunner` 与 `PersistentAgentRunner` 依赖反转，含 `multiagent/team/`）。`worktree/` 只使用标准库、配置和 `_disk`，不得依赖引擎、编排、提示或 UI 层。
 3. **无全局运行时状态 & 严禁 `os.chdir()`**：核心、工具、安全与 Worktree 逻辑严禁使用模块级全局可变单例、`os.chdir()` 或隐式 `os.getcwd()`/`Path.cwd()`；仅 `cli.py` 在启动时读取一次 `Path.cwd()`，其余全链路显式传入 `cwd` / `ToolContext` / 配置与管理器实例，确保 `v13.0` SubAgent、`v14.0` Git Worktree 与 `v15.0` Agent Team 并发安全。
 4. **协议翻译锁死在 `llm/` 内**：上层只认统一的 `Message`、`ContentBlock`、`StreamEvent`、`TokenUsage` 和中性工具 Schema（`{"name", "description", "input_schema"}`）；Anthropic 与 OpenAI 的线缆差异（`function` 包装、`role="tool"` 展开、`delta.tool_calls` 拼装、`cache_control` vs `cached_tokens`、`prompt_too_long` 错误归一化）不得外泄。
 5. **协议扩展点 + 离线确定性 TDD**：
@@ -103,7 +104,7 @@ src/treejcode/
 - **规范配置约定**：
   - 配置目录：项目级 `.treejcode/`，用户全局 `~/.treejcode/`（可由 `TREEJCODE_GLOBAL_CONFIG_DIR` 覆盖）
   - 配置文件：权限 JSON（`permissions.json`、`permissions.local.json`）；MCP & Hook YAML（`config.yaml`、`config.local.yaml`）；指令栈（`~/.treejcode/TREEJCODE.md` → `AGENTS.md` → `TREEJCODE.md` → `TREEJCODE.local.md`）
-  - 数据子目录：`.treejcode/sessions/`、`.treejcode/memory/`、`.treejcode/skills/`、`.treejcode/agents/`、`.treejcode/worktrees/`
+  - 数据子目录：`.treejcode/sessions/`、`.treejcode/memory/`、`.treejcode/skills/`、`.treejcode/agents/`、`.treejcode/worktrees/`、`.treejcode/teams/`
   - 敏感路径分级：`HARD_SENSITIVE_NAMES`（`config[.local].{json,yaml,yml}`、`permissions[.local].{json,yaml}`）硬拒绝写入；`PROTECTED_DIR_NAMES`（`skills/`、`agents/`）写入强制人工确认且 `bwrap` 只读钉死
 - **常用命令**：
   ```bash
@@ -116,12 +117,12 @@ src/treejcode/
 
 ---
 
-## 6. 当前已落地核心接口速查（截至 `v14.0`，实现提交 `4eb3bac`，分支 `main`）
+## 6. 当前已落地核心接口速查（截至 `v15.0`，实现提交 `d541767`，分支 `main`）
 
-> 供后续章节（`v15.0` Agent Team）直接对接使用，避免重复翻找代码。
+> 团队功能的接口和生命周期见第 6.8 节。
 
 ### 6.1 配置与入口（`config.py`、`cli.py`、`_disk.py`）
-- `AppConfig`：聚合 11 个子配置 —— `llm: LLMConfig`、`agent: AgentConfig`、`security: SecurityConfig`、`mcp: MCPSettings`、`compaction: CompactionConfig`、`session: SessionConfig`、`memory: MemoryConfig`、`skills: SkillConfig`、`hooks: HookConfig`、`subagents: SubAgentConfig`、`worktree: WorktreeConfig`；`AppConfig.from_env()` 读取 `.env` + 环境变量（不污染 `os.environ`），并自动对齐 `mcp.context_window_tokens` 与 `llm.context_window_tokens`。
+- `AppConfig`：聚合 12 个子配置 —— `llm: LLMConfig`、`agent: AgentConfig`、`security: SecurityConfig`、`mcp: MCPSettings`、`compaction: CompactionConfig`、`session: SessionConfig`、`memory: MemoryConfig`、`skills: SkillConfig`、`hooks: HookConfig`、`subagents: SubAgentConfig`、`worktree: WorktreeConfig`、`team: TeamConfig`；`AppConfig.from_env()` 读取 `.env` + 环境变量（不污染 `os.environ`），并自动对齐 `mcp.context_window_tokens` 与 `llm.context_window_tokens`。
 - `cli.py`：`main(argv=None)` 解析 `--sessions` / `--resume [SESSION_ID]` / `--no-session` / `--no-hooks`，仅此处调用一次 `Path.cwd()`，装配 `LLMClient`、`OsSandbox`、`SessionManager`、`MemoryStore`/`MemoryCoordinator`、`ToolRegistry`、`MCPManager`、`AgentLoop` 与 `TreeJCodeApp`。
 - `_disk.py`：`check_directory(cwd, directory)`、`is_private_file(path)`、`check_open_file(fd)`、`async finish_io(operation)`（抗取消保护原子写盘）。
 
@@ -135,7 +136,7 @@ src/treejcode/
 ### 6.3 工具与安全层（`tools/`、`security/`）
 - `ToolContext(cwd: Path, command_wrapper=None, search_root=None, single_link_only=False)`、`CommandWrapper(Protocol).prepare(command, cwd) -> PreparedCommand`、`ToolResult(content, is_error=False, metadata={})`、`ToolMiddleware`。
 - `ToolRegistry`：`register()`、`get()`、`enable()`/`disable()`、`list_tools()`、`get_schemas()`、`add_middleware()`、`scoped(allowed)`（共享底层无状态工具与中间件，隔离可见集——供 Skill/SubAgent 复用）、`async execute(name, params, ctx)`。
-- 内置工具：`setup_default_tools(registry, ..., bash_command_wrapper=sandbox)` 注册 `ReadFile`、`WriteFile`、`EditFile`、`Bash`、`Glob`、`Grep`；按功能动态注册 `ToolSearch`（`v7`）、`LoadSkill`（`v11`）、`Agent` / `TaskOutput`（`v13`）。
+- 内置工具：`setup_default_tools(registry, ..., bash_command_wrapper=sandbox)` 注册 `ReadFile`、`WriteFile`、`EditFile`、`Bash`、`Glob`、`Grep`；按功能动态注册 `ToolSearch`（`v7`）、`LoadSkill`（`v11`）、`Agent` / `TaskOutput`（`v13`）及第 6.8 节的团队工具（`v15`）。
 - `security/`：
   - `PermissionMode = Literal["default", "acceptEdits", "plan", "dontAsk", "bypassPermissions"]`；`SandboxMode = Literal["auto_allow", "enabled", "off"]`。
   - `RuleStore(cwd, config)`（加载全局/项目/本地 `permissions*.json`，`deny > ask > allow`，文件锁原子写入 `add_local_allow()`）。
@@ -143,22 +144,22 @@ src/treejcode/
   - `OsSandbox(config)` 实现 `CommandWrapper`，基于 Linux `bwrap` + cBPF `seccomp` 隔离 `Bash`（**每次 `prepare(command, cwd)` 按传入 `cwd` 动态计算绑定挂载**，不可用时安全降级）。
 
 ### 6.4 核心引擎、提示词与压缩（`core/`、`core/prompt/`、`core/compaction/`）
-- `AgentLoop`：核心编排器，同时实现 `ChildAgentRunner`（`run_spec()`）：
+- `AgentLoop`：核心编排器，同时实现 `ChildAgentRunner`（`run_spec()`）与 `PersistentAgentRunner`（`create_teammate_session()`）：
   - 执行入口：`run(user_message, *, cancel_event=None, initial_inline_skill=None, use_pending_turn=False) -> AsyncGenerator[AgentEvent, None]`、`run_skill()`、`compact()`、`emit_startup()`、`initialize_session()`、`init_sandbox()`、`init_mcp()`、`init_skills()`、`reload_hooks()`、`aclose()`；
-  - 16 种 `AgentEvent`（涵盖流式文本/思考、工具起止、权限审批、用量、压缩起止/失败、记忆更新、会话通知、Hook 告警、SubAgent 状态、循环结束）；`get_status_snapshot() -> AgentStatusSnapshot`；
-  - 子循环构造参数支持 `query_source`、`subagent_depth`、`verbatim_system_prompt`、`fixed_tool_schemas`、`model_override`、`static_allowed_tools`、`read_only_roots`、`on_background_event`、`enable_skills/hooks/subagents`。
+  - 17 种 `AgentEvent`（涵盖流式文本/思考、工具起止、权限审批、用量、压缩起止/失败、记忆更新、会话通知、Hook 告警、SubAgent 状态、TeamEvent、循环结束）；`get_status_snapshot() -> AgentStatusSnapshot`；
+  - 子循环构造参数支持 `query_source`、`subagent_depth`、`verbatim_system_prompt`、`fixed_tool_schemas`、`model_override`、`static_allowed_tools`、`read_only_roots`、`on_background_event`、`enable_skills/hooks/subagents/worktree/teams`。
 - `core/prompt/`：`SystemPromptBuilder`（7 段静态提示）、`collect_environment(cwd)`（`EnvironmentContext`）、`PromptPipeline`（`with_provider()`、`assemble()`，自动调用 `repair_message_chain(..., for_request=True)` 并向首/末 `user` 消息无侵入注入 `<system-reminder>`）。
 - `core/compaction/`：`spill_single_result()` / `enforce_turn_result_budget()`（`<tmpdir>/treejcode/tool-results/`）、`ContextTokenTracker`、`ContextCompactor`（自动/强制/紧急/手动压缩 + `pre_compact` 钩子 + 3 次熔断）、`PostCompactAttachmentProvider`（内置 `RecentFilesAttachmentProvider` 与 `v11` `SkillAttachmentProvider`）。
 
 ### 6.5 生态、记忆、命令、技能与钩子（`mcp/`、`memory/`、`commands/`、`skills/`、`hooks/`）
 - **`mcp/`**：`MCPManager(cwd, security_config, settings)` 管理 `StdioTransport` + `MCPClient`（协议 `2025-03-26`）+ `MCPToolWrapper` + `DeferredToolController`（超 10% 上下文窗口自动切 `client_deferred` 并注册 `ToolSearch`）。
 - **`memory/`**：`load_instructions()`（4 层指令文件 + `@include` 深度≤5）；`MemoryStore(cwd, security_config, config)` 管理 `<cwd>/.treejcode/memory/` 与 `MEMORY.md` 索引；`MemoryCoordinator` 驱动回合后提取（`MemoryExtractor`）与后台文件锁整合（`MemoryConsolidator` + `create_jailed_registry()`）。
-- **`commands/`**：`CommandRegistry`（`RLock` 线程安全）、`parse_command()`、`CommandDispatcher`、`UIController` 协议；`create_default_registry()` 注册 14 个内置命令（`/help`、`/status`、`/compact`、`/clear`、`/plan`、`/permission`、`/sandbox`、`/session`、`/resume`、`/memory`、`/skills`、`/hooks`、`/agents`、`/worktree`，后者可简写为 `/wt`）。
+- **`commands/`**：`CommandRegistry`（`RLock` 线程安全）、`parse_command()`、`CommandDispatcher`、`UIController` 协议；`create_default_registry()` 注册 15 个内置命令（`/help`、`/status`、`/compact`、`/clear`、`/plan`、`/permission`、`/sandbox`、`/session`、`/resume`、`/memory`、`/skills`、`/hooks`、`/agents`、`/team`、`/worktree`，后者可简写为 `/wt`）。
 - **`skills/`**：`SkillManager`（`project > user > builtin` 发现）、`LoadSkillTool`、`SkillReminderProvider`、`SkillAttachmentProvider`、`sync_skill_commands()`；3 个内置 Skill（`commit`、`review`、`skill-creator`）。
 - **`hooks/`**：`HookEngine(cwd, security_config, hook_config, agent_runner=...)` 支持 11 事件、4 执行器（`command`/`prompt`/`http`/`agent`）、`fork_for_subagent()`（共享不可变定义与 `http_client`，隔离 `_once_state` 与 `HookReminderProvider`，仅跑工具级事件）。
 
-### 6.6 多 Agent 底座（`multiagent/`，`v13.0`–`v14.0`）
-- 数据模型：`QuerySource`（`"main" | "subagent" | "fork" | "hook_agent"`）、`AgentDefinition`、`SubAgentSpawnSpec`、`SubAgentOutcome`、`SubAgentRunRecord`、`TaskNotification`、`ForkParentSnapshot`。
+### 6.6 多 Agent 底座（`multiagent/`，`v13.0`–`v15.0`）
+- 数据模型：`QuerySource`（`"main" | "subagent" | "fork" | "hook_agent" | "teammate"`）、`AgentDefinition`、`SubAgentSpawnSpec`、`SubAgentOutcome`、`SubAgentRunRecord`、`TaskNotification`、`ForkParentSnapshot`。
 - `SubAgentManager(cwd, security_config, config, runner, *, worktree_manager=None, on_event=None, on_usage=None)`：3 级发现（`project > user > builtin`）、6 层工具过滤漏斗、前台/后台任务托管（上限 `max_background_tasks=8`）、`get_task_output()`（含通知去重）、`cancel_all()` / `aclose()`。
 - 执行与工具：`ChildAgentRunner` 协议、`run_child_loop_to_completion()`、`SubAgentHookRunner`（实现 `v12` `AgentHookRunner`）；`AgentTool`（`category="read"`, `is_concurrency_safe=True`）与 `TaskOutputTool`；`SubAgentReminderProvider`；4 内置专家（`Explore`、`Plan`、`general-purpose`、可选 `Verification`）。
 
@@ -173,10 +174,14 @@ src/treejcode/
 - **清理**　子任务仅在检查成功、工作区干净且 HEAD 等于创建基线时删除。手动移除拒绝未提交、未跟踪和独有提交，显式 `--discard` 可放弃修改。启动时后台清理默认超过 7 天的临时工作区，0 关闭启动清理。过期清理只处理名称匹配且 Git 管理目录有 `treejcode-ephemeral` 创建记录的工作区，跳过活动或占用项。检查独有提交时 `--branches` 用短分支名排除自身，无远端也适用。
 - **Linux 沙箱**　按工作区 Git 指针与反向链接定位共用 Git 目录，将其挂载为可写，再只读覆盖 hooks 与 config。排除会让主仓库可写的重叠路径。
 
-### 6.8 后续章节
+### 6.8 进程内团队协作（`multiagent/team/`，`v15.0`）
 
-- **`v15.0`（多 Agent 团队协作）衔接点**：
-  - 复用 `v13.0` `ChildAgentRunner` / `SubAgentManager` / `ToolRegistry.scoped()` / `PromptPipeline.with_provider()` / `on_background_event` 与 `v14.0` `WorktreeManager`（`team/member` Slug 映射）；新增团队生命周期工具、共享任务 DAG、结构化 `SendMessage` 通信、`Coordinator Mode` 工具收敛与多执行后端。
+- **配置和归属**　每个主 `AgentLoop` 同时管理一个团队。`AppConfig.team` 默认启用，`TREEJCODE_TEAM_ENABLED`、`TREEJCODE_TEAM_MAX_TEAMMATES`、`TREEJCODE_TEAM_MAX_WAKES`、`TREEJCODE_TEAM_DEFAULT_MAX_TURNS` 分别控制开关、成员数（4）、每名成员的额外唤醒次数（12）和默认每轮迭代次数（15）。团队名和成员名限定为最多 24 位小写 ASCII 标识符。
+- **工具与权限**　Lead 初始仅开放团队工具 `TeamCreate`。建队后增加 `TeamSpawn`、`TeamStop`、`TeamWait`、`TeamDelete` 和四个协作工具。成员仅获独立绑定身份的 `TaskCreate`、`TaskUpdate`、`TaskList`、`SendMessage` 以及专家过滤后的基础工具。普通子代理和 Fork 均排除团队工具。成员按 `dontAsk` 或 `plan` 非交互执行，Lead 切入计划模式也会限制已有成员。禁止嵌套派发。
+- **任务板**　`SharedTaskBoard` 串行校验依赖、拒绝环、原子认领并在停止或异常时释放进行中的任务。默认上限 50 个。主仓库（非 Git 时为启动目录）下的 `.treejcode/teams/<name>/tasks.json` 通过临时文件原子替换，`events.jsonl` 追加消息审计。审计失败不影响内存投递。两个文件仅用于留档。
+- **通信**　`TeamMessageBus` 支持发给 Lead、指定成员或由 Lead 广播给 `*`。`TeammateSession` 以事件休眠，唤醒复用 `PersistentAgentSession` 的历史，仅累加四项用量差值。达到上限后拒绝继续投递并通知 Lead。提醒在请求提交后按 ID 确认，`TeamWait` 直接确认返回的消息，支持指定成员、超时和 Esc。Lead 空闲时仅显示通知，下一次用户回合再注入未读消息。
+- **隔离与退出**　显式指定 `TeamSpawn(isolation="worktree")` 才调用 `WorktreeManager.create_team_worktree()`，名称为 `team/<team>/<member>-<4hex>`。停止和解散时释放占用，仅在检查成功、工作区干净且 HEAD 未变时自动删除，其他情况报告保留位置或分支。`/clear`、`/session new`、`/resume` 和退出会关闭队友并清空旧通知。
+- **人工控制**　`/team [status|tasks|stop <name>|disband [--force]]` 调用 `get_team_status()`、`list_team_tasks()`、`stop_teammate()` 和 `disband_team()`。有成员工作时须显式强制解散。TUI 消费 `TeamEvent` 和 `AgentStatusSnapshot`，`live_status_snapshot()` 从内存刷新成员与任务计数，`/status` 显示相同摘要。
 
 ---
 
