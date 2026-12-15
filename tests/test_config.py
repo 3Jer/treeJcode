@@ -311,3 +311,22 @@ def test_subagent_env(monkeypatch):
     assert app.agent.mode == "dontAsk"
     assert not cfg.enabled and not cfg.allow_project_agents and cfg.enable_verification_agent
     assert (cfg.default_max_turns, cfg.max_background_tasks, cfg.fast_model) == (7, 3, "small")
+
+
+def test_worktree_config(monkeypatch):
+    from treejcode.config import AppConfig
+
+    for name, value in dict(
+        ENABLED="false",
+        STALE_DAYS="0",
+        SYMLINK_DIRS="a, b,",
+        COPY_FILES="dist/*, a",
+        GIT_TIMEOUT="1.5",
+    ).items():
+        monkeypatch.setenv("TREEJCODE_WORKTREE_" + name, value)
+    cfg = AppConfig.from_env().worktree
+    assert not cfg.enabled and cfg.stale_days == 0 and cfg.git_timeout_seconds == 1.5
+    assert cfg.symlink_directories == ("a", "b") and cfg.copy_ignored_files == ("dist/*", "a")
+    for name in ("", "..", "a/b", "a\\b"):
+        with pytest.raises(ValidationError):
+            type(cfg)(worktree_dir_name=name)
