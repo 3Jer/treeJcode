@@ -108,3 +108,38 @@ class FakeUIController:
 @pytest.fixture
 def ui():
     return FakeUIController()
+
+
+@pytest.fixture
+async def git_repo(tmp_path, monkeypatch):
+    import asyncio
+
+    for key in tuple(os.environ):
+        if key.startswith("GIT_"):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("TREEJCODE_GLOBAL_CONFIG_DIR", str(tmp_path / "global"))
+
+    async def git(cwd, *args):
+        proc = await asyncio.create_subprocess_exec(
+            "git",
+            *args,
+            cwd=cwd,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out, err = await asyncio.wait_for(proc.communicate(), 10)
+        assert proc.returncode == 0, err
+        return out.decode().strip()
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    await git(root, "init", "-b", "main")
+    await git(root, "config", "user.email", "test@example.invalid")
+    await git(root, "config", "user.name", "test")
+    (root / "shared").write_text("initial")
+    await git(root, "add", "shared")
+    await git(root, "commit", "-m", "base")
+    return root, git
