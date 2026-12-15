@@ -12,7 +12,10 @@ from treejcode.tools import Tool, ToolRegistry
 from .fork import has_fork_boilerplate
 from .models import AgentDefinition, QuerySource, SubAgentError
 
-ALL_SUBAGENT_DISALLOWED_TOOLS = frozenset({"LoadSkill", "TaskOutput"})
+LEAD_ONLY_TEAM_TOOLS = frozenset({"TeamCreate", "TeamDelete", "TeamSpawn", "TeamStop", "TeamWait"})
+TEAMMATE_COLLAB_TOOLS = frozenset({"TaskCreate", "TaskUpdate", "TaskList", "SendMessage"})
+TEAM_ONLY_TOOLS = LEAD_ONLY_TEAM_TOOLS | TEAMMATE_COLLAB_TOOLS
+ALL_SUBAGENT_DISALLOWED_TOOLS = frozenset({"LoadSkill", "TaskOutput"}) | TEAM_ONLY_TOOLS
 HOOK_AGENT_ALLOWED_TOOLS = frozenset({"ReadFile", "Grep", "Glob"})
 HARD_MAX_DEPTH = 2
 
@@ -83,3 +86,18 @@ def validate_agent_invocation(
             raise SubAgentError("Forked subagents cannot spawn another forked subagent.")
         if query_source == "subagent":
             raise SubAgentError("Definition-based subagents cannot spawn forked subagents.")
+
+
+def filter_teammate_tools(
+    parent_tools: ToolRegistry | Sequence[Tool],
+    definition: AgentDefinition,
+    *,
+    effective_mode: PermissionMode,
+) -> frozenset[str]:
+    return (
+        filter_definition_tools(
+            parent_tools, definition, effective_mode=effective_mode, depth=1, max_depth=1
+        )
+        - {"Agent", "TaskOutput"}
+        - TEAM_ONLY_TOOLS
+    )

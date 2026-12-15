@@ -2,15 +2,34 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import aclosing
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 from uuid import uuid4
 
 from treejcode.config import SubAgentConfig
 from treejcode.core.events import AgentErrorEvent, LoopCompleteEvent
 from treejcode.hooks import HookContext
+from treejcode.session.models import TokenUsage
 
 from .filters import HOOK_AGENT_ALLOWED_TOOLS
 from .models import SubAgentOutcome, SubAgentSpawnSpec
+
+if TYPE_CHECKING:
+    from .team.models import TeammateSpawnSpec
+
+
+class PersistentAgentSession(Protocol):
+    @property
+    def total_usage(self) -> TokenUsage: ...
+
+    async def run_turn(
+        self, prompt: str, *, cancel_event: asyncio.Event | None = None
+    ) -> SubAgentOutcome: ...
+
+    async def aclose(self) -> None: ...
+
+
+class PersistentAgentRunner(Protocol):
+    def create_teammate_session(self, spec: TeammateSpawnSpec) -> PersistentAgentSession: ...
 
 
 class ChildAgentRunner(Protocol):

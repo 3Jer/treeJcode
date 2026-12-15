@@ -154,6 +154,30 @@ class SubAgentEvent(BaseModel):
     message: str = ""
 
 
+type TeamEventKind = Literal[
+    "team_created",
+    "team_deleted",
+    "member_spawned",
+    "member_working",
+    "member_idle",
+    "member_stopped",
+    "member_error",
+    "message_for_lead",
+]
+
+
+class TeamEvent(BaseModel):
+    type: Literal["team"] = "team"
+    team_name: str
+    kind: TeamEventKind
+    member_name: str = ""
+    message: str = ""
+    working_count: int = 0
+    idle_count: int = 0
+    tasks_done: int = 0
+    tasks_total: int = 0
+
+
 type AgentEvent = (
     ThinkingDeltaAgentEvent
     | TextDeltaAgentEvent
@@ -167,6 +191,7 @@ type AgentEvent = (
     | CompactionCompleteEvent
     | CompactionFailedEvent
     | MemoryUpdatedEvent
+    | TeamEvent
     | SubAgentEvent
     | HookExecutionEvent
     | SessionNoticeEvent
