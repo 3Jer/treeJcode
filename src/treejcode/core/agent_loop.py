@@ -392,6 +392,7 @@ class AgentLoop:
                 self,
                 on_event=self._on_subagent_event,
                 on_usage=conversation.record_usage,
+                worktree_manager=self._worktree_manager,
             )
             if registry.get("Agent") is None:
                 registry.register(AgentTool(self._subagent_manager, self._delegation_context))
@@ -444,6 +445,7 @@ class AgentLoop:
                 tool for tool in self._registry.list_tools() if self._tool_allowed(tool.name)
             ],
             parent_mode=self.mode,
+            parent_cwd=self.cwd,
             fork_snapshot=self._turn_fork_snapshot,
             cancel_event=self._turn_cancel_event,
         )
@@ -482,9 +484,11 @@ class AgentLoop:
             self._client,
             conversation,
             registry,
-            self._tool_context,
+            replace(self._tool_context, cwd=spec.worktree_path or self.cwd),
+            worktree_manager=self._worktree_manager,
+            enable_worktree=False,
             config=self._config.model_copy(update={"mode": mode, "max_iterations": spec.max_turns}),
-            environment=self._environment,
+            environment=None if spec.worktree_path and not fork else self._environment,
             os_name=self._os_name,
             security_config=self._security_config,
             sandbox=self._sandbox,
@@ -508,7 +512,9 @@ class AgentLoop:
                 if spec.fork_snapshot
                 else allowed
             ),
-            read_only_roots=self._read_only_roots,
+            read_only_roots=(*self._resolve_read_only_roots(), *spec.worktree_read_only_roots)
+            if spec.worktree_path
+            else self._effective_read_only_roots(),
             on_background_event=self._on_subagent_event,
         )
         if interactive:
@@ -672,7 +678,8 @@ class AgentLoop:
             enable_hooks=False,
             model_override=meta.model,
             static_allowed_tools=allowed,
-            read_only_roots=self._read_only_roots,
+            read_only_roots=self._effective_read_only_roots(),
+            enable_worktree=False,
         )
         # Explicit forks emit approval events on the child stream. Responses arrive
         # through the parent, while implicit forks already use the parent's handler.

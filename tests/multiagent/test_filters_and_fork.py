@@ -73,7 +73,7 @@ def test_guard_and_model():
         resolve_subagent_model(m, config=cfg) for m in (" FAST ", "mini", "inherit", " custom ")
     ] == [None, "x", None, "custom"]
     for source, depth, history, params, error in [
-        ("main", 0, (), {"isolation": "worktree"}, "v14.0"),
+        ("main", 0, (), {"isolation": "docker"}, "Unsupported isolation"),
         ("fork", 1, (), {}, "another forked"),
         ("main", 0, (Message.user_text("<FORK_BOILERPLATE>"),), {}, "another forked"),
         ("subagent", 1, (), {}, "Definition"),

@@ -66,11 +66,16 @@ def validate_agent_invocation(
     depth: int,
     parent_messages: Sequence[Message],
     config: SubAgentConfig,
+    parent_mode: PermissionMode = "default",
+    effective_isolation: str | None = None,
 ) -> None:
-    if "isolation" in params:
-        raise SubAgentError(
-            "SubAgent 'isolation' (Git Worktree) is not supported in v13.0; scheduled for v14.0."
-        )
+    if params.get("isolation") not in (None, "", "worktree"):
+        raise SubAgentError("Unsupported isolation mode; only 'worktree' is supported.")
+    if (params.get("isolation") or effective_isolation) == "worktree":
+        if parent_mode == "plan":
+            raise SubAgentError("Worktree isolation is not allowed in plan mode.")
+        if query_source == "hook_agent":
+            raise SubAgentError("Hook agents cannot use worktree isolation.")
     if query_source == "hook_agent" or depth >= min(config.max_depth, HARD_MAX_DEPTH):
         raise SubAgentError("SubAgent nesting limit reached.")
     if not (params.get("subagent_type") or "").strip():

@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from time import time_ns
 from typing import Any
@@ -13,6 +14,8 @@ from treejcode.core.events import SubAgentEvent
 from treejcode.security.models import PermissionMode, SecurityConfig
 from treejcode.session.models import Message, TokenUsage
 from treejcode.tools import Tool, ToolRegistry, ToolResult
+from treejcode.worktree import WorktreeError, WorktreeManager
+from treejcode.worktree.notice import build_worktree_notice
 
 from .filters import filter_definition_tools, resolve_subagent_model, validate_agent_invocation
 from .fork import build_forked_messages
@@ -41,10 +44,13 @@ class SubAgentManager:
         config: SubAgentConfig,
         runner: ChildAgentRunner,
         *,
+        worktree_manager: WorktreeManager | None = None,
         on_event: Callable[[SubAgentEvent], None] | None = None,
         on_usage: Callable[[TokenUsage], None] | None = None,
     ) -> None:
         self._cwd = cwd
+        self._worktree_manager = worktree_manager
+        self._starting_background = 0
         self._security = security_config
         self.config = config
         self._runner = runner
@@ -156,14 +162,19 @@ class SubAgentManager:
         query_source: QuerySource = "main",
         depth: int = 0,
         parent_messages: Sequence[Message] = (),
+        parent_cwd: Path | None = None,
         parent_tools: ToolRegistry | Sequence[Tool] = (),
         parent_mode: PermissionMode = "default",
         fork_snapshot: ForkParentSnapshot | None = None,
         cancel_event: asyncio.Event | None = None,
     ) -> ToolResult:
         try:
+            definition = self.get_definition((params.get("subagent_type") or "").strip())
+            isolation = params.get("isolation") or (definition.isolation if definition else None)
             validate_agent_invocation(
                 params,
+                parent_mode=parent_mode,
+                effective_isolation=isolation,
                 query_source=query_source,
                 depth=depth,
                 parent_messages=parent_messages,
@@ -172,11 +183,33 @@ class SubAgentManager:
             spec = self._resolve(params, depth + 1, parent_tools, parent_mode, fork_snapshot)
             if (
                 spec.background
-                and sum(not t.done() for t in self._background_tasks)
+                and self._starting_background + sum(not t.done() for t in self._background_tasks)
                 >= self.config.max_background_tasks
             ):
                 raise SubAgentError("Background subagent limit reached (max_background_tasks).")
-        except SubAgentError as exc:
+            if isolation == "worktree":
+                if not self._worktree_manager:
+                    raise SubAgentError("Worktree isolation is disabled.")
+                self._starting_background += int(spec.background)
+                try:
+                    wt = await self._worktree_manager.create_ephemeral_worktree(base_ref="HEAD")
+                finally:
+                    self._starting_background -= int(spec.background)
+                notice = build_worktree_notice(parent_cwd or self._cwd, wt.path, wt.branch)
+                prompt = notice + "\n\n" + spec.prompt
+                spec = replace(
+                    spec,
+                    prompt=prompt,
+                    isolation="worktree",
+                    worktree_name=wt.name,
+                    worktree_path=wt.path,
+                    worktree_branch=wt.branch,
+                    worktree_read_only_roots=wt.symlinked_targets,
+                    seeded_messages=build_forked_messages(spec.fork_snapshot.messages, prompt)
+                    if spec.fork_snapshot
+                    else (),
+                )
+        except (SubAgentError, WorktreeError) as exc:
             return ToolResult(content=str(exc), is_error=True)
         record = SubAgentRunRecord(
             spec.task_id,
@@ -219,36 +252,46 @@ class SubAgentManager:
             logging.getLogger(__name__).exception("Subagent event listener failed")
 
     async def _run(self, spec: SubAgentSpawnSpec, r: SubAgentRunRecord) -> SubAgentOutcome:
+        cancelled = None
+        cleanup = None
         try:
             outcome = await self._runner.run_spec(spec, cancel_event=r.cancel_event)
-        except asyncio.CancelledError:
-            self._finish(
-                r,
-                SubAgentOutcome(
-                    r.task_id,
-                    r.agent_type,
-                    r.description,
-                    "cancelled",
-                    "",
-                    "cancelled",
-                    0,
-                    TokenUsage(),
-                ),
-            )
-            raise
-        except Exception as exc:
+        except (asyncio.CancelledError, Exception) as exc:
+            if isinstance(exc, asyncio.CancelledError):
+                cancelled = exc
             outcome = SubAgentOutcome(
                 r.task_id,
                 r.agent_type,
                 r.description,
-                "failed",
+                "cancelled" if cancelled else "failed",
                 "",
-                "error",
+                "cancelled" if cancelled else "error",
                 0,
                 TokenUsage(),
-                str(exc) or type(exc).__name__,
+                "" if cancelled else str(exc) or type(exc).__name__,
+            )
+        finally:
+            if spec.worktree_name and self._worktree_manager:
+                task = asyncio.create_task(self._worktree_manager.auto_cleanup(spec.worktree_name))
+                while not task.done():
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError as exc:
+                        cancelled = exc
+                cleanup = task.result()
+        if cleanup and cleanup.kept:
+            path = str(cleanup.path or spec.worktree_path)
+            branch = cleanup.branch or spec.worktree_branch
+            note = f"\n\n[Worktree retained at {path} (branch: {branch})]"
+            outcome = replace(
+                outcome,
+                final_text=outcome.final_text + note,
+                worktree_path=path,
+                worktree_branch=branch,
             )
         self._finish(r, outcome)
+        if cancelled:
+            raise cancelled
         return outcome
 
     def _finish(self, r: SubAgentRunRecord, outcome: SubAgentOutcome) -> None:
@@ -259,6 +302,7 @@ class SubAgentManager:
             outcome.iterations,
         )
         r.final_text, r.error, r.usage = outcome.final_text, outcome.error, outcome.usage
+        r.worktree_path, r.worktree_branch = outcome.worktree_path, outcome.worktree_branch
         if self._on_usage:
             self._on_usage(r.usage)
         if r.background:
@@ -271,12 +315,19 @@ class SubAgentManager:
                     r.final_text,
                     r.iterations,
                     r.error,
+                    r.worktree_path,
+                    r.worktree_branch,
                 )
             )
         self._emit(r)
 
     def _result(self, r: SubAgentRunRecord, *, include_status: bool = False) -> ToolResult:
         text = r.error or r.final_text or r.status
+        worktree = {}
+        if r.worktree_path:
+            worktree = {"worktree_path": r.worktree_path, "worktree_branch": r.worktree_branch}
+            if r.error:
+                text += r.final_text
         return ToolResult(
             content=f"{r.task_id} [{r.status}]\n{text}" if include_status else text,
             is_error=r.status in {"failed", "cancelled"},
@@ -289,6 +340,7 @@ class SubAgentManager:
                 "iterations": r.iterations,
                 "finish_reason": r.finish_reason,
                 "usage": r.usage.model_dump(),
+                **worktree,
             },
         )
 

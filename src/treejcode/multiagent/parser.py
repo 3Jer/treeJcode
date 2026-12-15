@@ -11,7 +11,7 @@ from pydantic.alias_generators import to_camel
 from treejcode.config import SubAgentConfig
 from treejcode.security.models import PermissionMode
 
-from .models import AgentDefinition, AgentSource, SubAgentError
+from .models import AgentDefinition, AgentSource, IsolationMode, SubAgentError
 
 MAX_FILE_BYTES = 1 << 20
 AGENT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$", re.ASCII)
@@ -35,6 +35,7 @@ class _Header(BaseModel):
     max_turns: int | None = Field(default=None, ge=1)
     background: bool = False
     read_only: bool = False
+    isolation: IsolationMode | None = None
 
 
 def parse_agent(
@@ -50,10 +51,6 @@ def parse_agent(
         raise SubAgentError("Empty or oversized agent body.")
     try:
         raw = yaml.safe_load(parts[1])
-        if isinstance(raw, dict) and raw.pop("isolation", None) not in (None, ""):
-            raise SubAgentError(
-                "Field 'isolation' (Git Worktree) is not supported in v13.0; scheduled for v14.0."
-            )
         header = _Header.model_validate(raw)
     except (yaml.YAMLError, ValueError, RecursionError) as exc:
         raise SubAgentError(f"Invalid agent frontmatter: {exc}") from exc
@@ -62,6 +59,7 @@ def parse_agent(
     if source == "project" and header.permission_mode == "bypassPermissions":
         raise SubAgentError("Project agents cannot use bypassPermissions.")
     return AgentDefinition(
+        isolation=header.isolation,
         name=header.name,
         source=source,
         source_path=source_path,

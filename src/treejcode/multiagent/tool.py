@@ -52,8 +52,9 @@ class AgentTool(BaseTool):
                     },
                     "isolation": {
                         "type": "string",
-                        "description": "Reserved for v14.0 Git Worktree isolation "
-                        "(currently unsupported).",
+                        "enum": ["worktree"],
+                        "description": "Optional filesystem isolation mode. Set to 'worktree' "
+                        "to run the subagent in a temporary isolated Git Worktree.",
                     },
                 },
                 "required": ["prompt", "description"],

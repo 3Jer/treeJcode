@@ -111,7 +111,7 @@ async def test_tools(tmp_path):
     ]:
         assert (await registry.execute("Agent", {**params, **extra}, ctx)).is_error
     error = await registry.execute("Agent", {**params, "isolation": "worktree"}, ctx)
-    assert error.is_error and "v14.0" in error.content
+    assert error.is_error and "Worktree" in error.content
     result = await registry.execute("Agent", params, ctx)
     assert result.content == "result <&>" and result.metadata["usage"]["input_tokens"] == 7
     assert (
