@@ -184,3 +184,29 @@ async def test_failed_probe_falls_back_only_for_implicit_auto(
         await sandbox.set_mode("enabled")
     assert sandbox.status.configured_mode == mode
     assert (await sandbox.set_mode("off")).configured_mode == "off"
+
+
+async def test_worktree_mounts(available_bwrap, git_repo):
+    from treejcode.security.os_sandbox import OsSandbox
+
+    root, git = git_repo
+    path = root / ".treejcode/worktrees/demo"
+    await git(root, "worktree", "add", "-b", "worktree-demo", str(path))
+    sandbox = OsSandbox(
+        SecurityConfig(sandbox_mode="enabled", sandbox_seccomp=False), probe_runner=available_bwrap
+    )
+    argv = (await sandbox.prepare("git commit", path)).argv
+    mounts = [argv[i : i + 3] for i, v in enumerate(argv) if v in ("--bind", "--ro-bind")]
+    common = str(root / ".git")
+    assert ("--bind", common, common) in mounts
+    assert ("--bind", str(root), str(root)) not in mounts
+    for name in ("config", "hooks"):
+        target = common + "/" + name
+        assert mounts.index(("--ro-bind", target, target)) > mounts.index(
+            ("--bind", common, common)
+        )
+    writable = [target for flag, _, target in mounts if flag == "--bind"]
+    assert not any(str(root).startswith(target + "/") for target in writable)
+    (path / ".git").write_text("gitdir: " + str(root))
+    argv = (await sandbox.prepare("true", path)).argv
+    assert str(root) not in argv

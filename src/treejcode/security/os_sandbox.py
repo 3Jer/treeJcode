@@ -18,6 +18,9 @@ from treejcode.security.path_sandbox import (
     resolve_sandbox_path,
     sensitive_targets,
 )
+from treejcode.security.path_sandbox import (
+    worktree_common_dir as _resolve_worktree_git_common_dir,
+)
 from treejcode.tools.base import PreparedCommand
 
 AUDIT_ARCH_X86_64: Final = 0xC000003E
@@ -235,6 +238,11 @@ def _mount_paths(cwd: Path, config: SecurityConfig) -> tuple[tuple[Path, ...], t
         for path in (*sensitive_targets(cwd, config), *config_roots(cwd, config))
         if path.exists()
     )
+    if common := _resolve_worktree_git_common_dir(roots[0]):
+        roots = (*roots, common)
+        for target in (common / "hooks", common / "config"):
+            if target.exists():
+                protected[target.resolve()] = None
     return tuple(root for root in roots if root.is_dir()), tuple(protected)
 
 
