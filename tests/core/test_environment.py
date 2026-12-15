@@ -87,7 +87,10 @@ async def test_git_probe_rejects_invalid_work_tree_result(tmp_path, monkeypatch,
 
     async def spawn(*args, **kwargs):
         assert args == ("git", "rev-parse", "--is-inside-work-tree")
+        env = kwargs.pop("env")
+        assert env["GIT_TERMINAL_PROMPT"] == "0" and env["GIT_ASKPASS"] == ""
         assert kwargs == {
+            "stdin": asyncio.subprocess.DEVNULL,
             "cwd": tmp_path,
             "stdout": asyncio.subprocess.PIPE,
             "stderr": asyncio.subprocess.PIPE,

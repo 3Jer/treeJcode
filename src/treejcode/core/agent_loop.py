@@ -18,6 +18,7 @@ from treejcode.config import (
     HookConfig,
     SkillConfig,
     SubAgentConfig,
+    WorktreeConfig,
 )
 from treejcode.core._cancellation import Cancellation, RunCancelled, join_tasks
 from treejcode.core.compaction import (
@@ -122,6 +123,16 @@ from treejcode.skills import (
 from treejcode.skills.tool import LoadSkillTool
 from treejcode.tools import Tool, ToolContext, ToolRegistry, ToolResult
 from treejcode.tools.builtins.bash import BashTool
+from treejcode.worktree import (
+    ExitWorktreeAction,
+    StaleCleanupReport,
+    Worktree,
+    WorktreeCleanupResult,
+    WorktreeError,
+    WorktreeManager,
+    WorktreeSession,
+)
+from treejcode.worktree.notice import WorktreeReminderProvider
 
 if TYPE_CHECKING:
     from treejcode.commands.registry import CommandRegistry
@@ -158,6 +169,9 @@ class AgentStatusSnapshot:
     hooks_count: int = 0
     agents_count: int = 0
     running_subagents_count: int = 0
+    active_worktree_name: str | None = None
+    active_worktree_branch: str | None = None
+    worktrees_count: int = 0
 
 
 class _ResponseError(RuntimeError):
@@ -237,6 +251,9 @@ class AgentLoop:
         subagent_config: SubAgentConfig | None = None,
         subagent_manager: SubAgentManager | None = None,
         enable_subagents: bool = True,
+        worktree_config: WorktreeConfig | None = None,
+        worktree_manager: WorktreeManager | None = None,
+        enable_worktree: bool = True,
         query_source: QuerySource = "main",
         subagent_depth: int = 0,
         verbatim_system_prompt: str | None = None,
@@ -355,6 +372,16 @@ class AgentLoop:
                         manager, on_inline_loaded=self._activate_inline, run_fork=self._run_fork
                     )
                 )
+        self._worktree_manager = worktree_manager
+        self._worktree_read_only_roots: tuple[Path, ...] = ()
+        self._stale_cleanup_task: asyncio.Task[None] | None = None
+        if enable_worktree and query_source == "main":
+            self._worktree_manager = worktree_manager or WorktreeManager(
+                self.cwd, self._security_config, worktree_config
+            )
+            self._prompt_pipeline = self._prompt_pipeline.with_provider(
+                WorktreeReminderProvider(lambda: self.active_worktree_session)
+            )
         self._subagent_manager = None
         self._subagent_provider = None
         if enable_subagents and self._subagent_config.enabled:
@@ -551,6 +578,8 @@ class AgentLoop:
                 await self._fire("session_end")
             await self._hook_engine.cancel_agent_tasks()
             self._hook_engine.reset_session_state()
+        if self.active_worktree_session:
+            await self._leave_worktree()
 
     @property
     def skill_manager(self) -> SkillManager | None:
@@ -788,12 +817,108 @@ class AgentLoop:
     def plan_file(self) -> str:
         return self._config.plan_file
 
+    @property
+    def active_worktree_session(self) -> WorktreeSession | None:
+        return self._worktree_manager.current_session if self._worktree_manager else None
+
+    def _require_worktrees(self) -> WorktreeManager:
+        if not self._worktree_manager or self._query_source != "main":
+            raise WorktreeError("Worktree management is disabled.")
+        return self._worktree_manager
+
+    def _resolve_read_only_roots(self) -> tuple[Path, ...]:
+        roots = self._read_only_roots
+        return tuple(roots() if callable(roots) else roots)
+
+    def _effective_read_only_roots(self) -> tuple[Path, ...]:
+        return (*self._resolve_read_only_roots(), *self._worktree_read_only_roots)
+
+    def _apply_workspace_cwd(
+        self, new_cwd: Path, *, worktree_read_only_roots: tuple[Path, ...] = ()
+    ) -> None:
+        self._tool_context = replace(self._tool_context, cwd=new_cwd)
+        self._worktree_read_only_roots = worktree_read_only_roots
+        self._permissions = None
+        self._environment = None
+        self._compactor.cwd = new_cwd
+        self._compactor.file_tracker.clear()
+
+    async def create_worktree(self, name: str, *, base_ref: str = "HEAD") -> Worktree:
+        with self._exclusive_operation():
+            return await self._require_worktrees().create_worktree(name, base_ref=base_ref)
+
+    async def enter_worktree(self, name: str) -> Worktree:
+        with self._exclusive_operation():
+            wt, _ = await self._require_worktrees().enter_worktree(
+                name, session_id=self.session_id, original_cwd=self.cwd
+            )
+            self._apply_workspace_cwd(wt.path, worktree_read_only_roots=wt.symlinked_targets)
+            return wt
+
+    async def _leave_worktree(
+        self, action: ExitWorktreeAction = "keep", discard_changes: bool = False
+    ) -> WorktreeCleanupResult:
+        cwd, result = await self._require_worktrees().exit_worktree(
+            action=action, discard_changes=discard_changes
+        )
+        self._apply_workspace_cwd(cwd)
+        return result
+
+    async def exit_worktree(
+        self, *, action: ExitWorktreeAction = "keep", discard_changes: bool = False
+    ) -> WorktreeCleanupResult:
+        with self._exclusive_operation():
+            return await self._leave_worktree(action, discard_changes)
+
+    async def remove_worktree(
+        self, name: str, *, discard_changes: bool = False
+    ) -> WorktreeCleanupResult:
+        with self._exclusive_operation():
+            return await self._require_worktrees().remove_worktree(
+                name, discard_changes=discard_changes
+            )
+
+    async def list_worktrees(self) -> tuple[Worktree, ...]:
+        with self._exclusive_operation():
+            return await self._require_worktrees().list_worktrees()
+
+    async def cleanup_stale_worktrees(self) -> StaleCleanupReport:
+        with self._exclusive_operation():
+            return await self._require_worktrees().cleanup_stale_worktrees()
+
+    async def _cleanup_on_start(self) -> None:
+        cwd = self.cwd
+        with suppress(WorktreeError, OSError):
+            if await asyncio.to_thread(
+                lambda: any(
+                    (p / ".git").is_file() or (p / ".git" / "HEAD").is_file()
+                    for p in (cwd, *cwd.parents)
+                )
+            ):
+                await self._require_worktrees().cleanup_stale_worktrees()
+
+    async def _restore_workspace(self) -> None:
+        try:
+            wt, notice = await self._require_worktrees().restore_session_worktree(self.session_id)
+        except (WorktreeError, OSError) as exc:
+            wt, notice = None, str(exc)
+        if wt:
+            self._apply_workspace_cwd(wt.path, worktree_read_only_roots=wt.symlinked_targets)
+        if notice:
+            self._notices.append(
+                SessionNoticeEvent(level="info" if wt else "warning", message=notice)
+            )
+
     async def get_status_snapshot(self) -> AgentStatusSnapshot:
         memory_count = None
         if self.memory_enabled:
             with suppress(OSError):
                 memory_count = len(await self.list_memories())
+        current = self.active_worktree_session
         return AgentStatusSnapshot(
+            active_worktree_name=current.worktree_name if current else None,
+            active_worktree_branch=current.worktree_branch if current else None,
+            worktrees_count=self._worktree_manager.count if self._worktree_manager else 0,
             mode=self.mode,
             sandbox_status=self.sandbox_status,
             provider=self.provider_name,
@@ -866,13 +991,25 @@ class AgentLoop:
                 await self._guard_io(
                     self._session_manager.cleanup_expired(keep_session_id=self._session_id)
                 )
-            return await self._initialize_history(self._recovered_session)
+            events = await self._initialize_history(self._recovered_session)
+            manager = self._worktree_manager
+            if (
+                self._query_source == "main"
+                and manager
+                and manager.config.enabled
+                and manager.config.stale_days > 0
+                and self._stale_cleanup_task is None
+            ):
+                self._stale_cleanup_task = asyncio.create_task(self._cleanup_on_start())
+            return events
 
     async def _initialize_history(
         self, recovered: RecoveredSession | None
     ) -> tuple[AgentEvent, ...]:
         events: list[AgentEvent] = []
         if recovered:
+            if self._query_source == "main" and self._worktree_manager:
+                await self._restore_workspace()
             self._conversation.restore_messages(
                 recovered.messages, total_usage=recovered.total_usage
             )
@@ -1125,6 +1262,9 @@ class AgentLoop:
         if self._closed:
             return
         self._closed = True
+        if self._stale_cleanup_task:
+            self._stale_cleanup_task.cancel()
+            await join_tasks(self._stale_cleanup_task)
         try:
             if self._subagent_manager:
                 await self._subagent_manager.aclose()
@@ -1563,7 +1703,9 @@ class AgentLoop:
                 return str(exc)
             self._permissions = PermissionMiddleware(
                 PermissionEngine(
-                    store, plan_file=self._config.plan_file, read_only_roots=self._read_only_roots
+                    store,
+                    plan_file=self._config.plan_file,
+                    read_only_roots=self._effective_read_only_roots,
                 ),
                 get_mode=lambda: self.mode,
                 sandbox_auto_allow=lambda: self.sandbox_status.effective_mode == "auto_allow",

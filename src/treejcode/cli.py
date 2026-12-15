@@ -19,6 +19,8 @@ from treejcode.session import InvalidSessionIdError, SessionManager
 from treejcode.session.manager import ConversationManager
 from treejcode.tools import ToolContext, ToolRegistry, setup_default_tools
 from treejcode.ui.app import TreeJCodeApp
+from treejcode.worktree import WorktreeError
+from treejcode.worktree.git_ops import resolve_repo_anchor
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -47,7 +49,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     config = app_config.llm
     cwd = Path.cwd()
-    manager = SessionManager(cwd, app_config.security, app_config.session)
+    root = cwd
+    if app_config.worktree.enabled:
+        try:
+            anchor = asyncio.run(
+                resolve_repo_anchor(cwd, timeout=app_config.worktree.git_timeout_seconds)
+            )
+            if anchor:
+                root = anchor.repo_root
+        except WorktreeError:
+            pass
+    manager = SessionManager(root, app_config.security, app_config.session)
     active = recovered = None
     try:
         if args.sessions:
@@ -79,7 +91,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     client = create_llm_client(config)
     sandbox = OsSandbox(app_config.security)
-    store = MemoryStore(cwd, app_config.security, app_config.memory)
+    store = MemoryStore(root, app_config.security, app_config.memory)
     agent = AgentLoop(
         client=client,
         session_manager=manager,
@@ -94,6 +106,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         skill_config=app_config.skills,
         hook_config=app_config.hooks,
         subagent_config=app_config.subagents,
+        worktree_config=app_config.worktree,
         context_window_tokens=config.context_window_tokens,
         base_system_prompt=config.system_prompt,
         security_config=app_config.security,

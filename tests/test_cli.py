@@ -52,6 +52,7 @@ def test_main_wires_agent_config_and_default_tools(
     monkeypatch.setenv("TREEJCODE_SYSTEM_PROMPT", system_prompt)
     monkeypatch.setenv("TREEJCODE_MAX_ITERATIONS", "12")
     monkeypatch.setenv("TREEJCODE_SUBAGENT_FAST_MODEL", "small-model")
+    monkeypatch.setenv("TREEJCODE_WORKTREE_STALE_DAYS", "0")
     monkeypatch.setenv("TREEJCODE_CONTEXT_WINDOW", "32000")
     (tmp_path / "test.txt").write_text("CLI working directory")
     client = FakeLLMClient(
@@ -75,6 +76,7 @@ def test_main_wires_agent_config_and_default_tools(
         assert app.agent.conversation.messages == ()
         assert app.agent.config.max_iterations == 12
         assert app.agent.subagent_manager.config.fast_model == "small-model"
+        assert app.agent._worktree_manager.config.stale_days == 0
         assert app.agent.context_window_tokens == 32000
 
         async def complete():

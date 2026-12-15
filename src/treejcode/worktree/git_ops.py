@@ -16,11 +16,16 @@ class GitError(WorktreeError):
         self.code = code
 
 
-async def _run_git(cwd: Path, *args: str, timeout: float) -> str:
+def git_environment() -> dict[str, str]:
     env = os.environ.copy()
     for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_NAMESPACE"):
         env.pop(key, None)
     env.update(GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="", GCM_INTERACTIVE="never", LC_ALL="C")
+    return env
+
+
+async def _run_git(cwd: Path, *args: str, timeout: float) -> str:
+    env = git_environment()
     spawn = asyncio.create_task(
         asyncio.create_subprocess_exec(
             "git",
