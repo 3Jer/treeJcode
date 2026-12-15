@@ -17,7 +17,7 @@ def test_defaults_are_independent():
     second = commands.create_default_registry()
     first.unregister("help")
     assert not first.find("?") and second.find("?").name == "help"
-    assert len(second.list_commands(include_hidden=True)) == 14
+    assert len(second.list_commands(include_hidden=True)) == 15
     assert second.find("c").cancellable and second.find("skills").type == "local"
     assert second.find("review") is None
 

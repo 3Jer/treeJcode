@@ -189,6 +189,15 @@ class AgentStatusSnapshot:
     team_tasks_done: int = 0
     team_tasks_total: int = 0
 
+    @property
+    def team_summary(self) -> str:
+        if not self.active_team_name:
+            return ""
+        return (
+            f"Team: {self.active_team_name} ({self.team_working_count}w/"
+            f"{self.team_idle_count}i · T {self.team_tasks_done}/{self.team_tasks_total})"
+        )
+
 
 class _ResponseError(RuntimeError):
     def __init__(self, event: ErrorEvent) -> None:
@@ -1069,6 +1078,10 @@ class AgentLoop:
         if self.memory_enabled:
             with suppress(OSError):
                 memory_count = len(await self.list_memories())
+        return self.live_status_snapshot(memory_count)
+
+    def live_status_snapshot(self, memory_count: int | None = None) -> AgentStatusSnapshot:
+        """Read in-memory state for the TUI without scanning memory files."""
         current = self.active_worktree_session
         team = self._team_manager
         done, total = team.board.counts() if team else (0, 0)

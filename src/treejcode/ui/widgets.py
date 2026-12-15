@@ -246,6 +246,7 @@ class StatusBar(Static):
         context_window: int = 0,
         compaction_circuit_open: bool = False,
         active_worktree: str | None = None,
+        team_summary: str = "",
     ) -> None:
         self._mode_label = f"Mode: {_MODE_LABELS[mode]} | Sandbox: {SANDBOX_LABELS[sandbox]}"
         self._tokens = (
@@ -256,6 +257,8 @@ class StatusBar(Static):
             self._mode_label += f" | Ctx: {context_tokens / context_window:.0%}"
             if compaction_circuit_open:
                 self._mode_label += " [Compact paused]"
+        if team_summary:
+            self._mode_label += f" | {team_summary}"
         if active_worktree:
             self._mode_label += f" | WT: {active_worktree}"
         self._mode_label += " | /plan 退出" if mode == "plan" else " | /help"

@@ -34,6 +34,7 @@ from treejcode.core import (
     PermissionRequestEvent,
     SessionNoticeEvent,
     SubAgentEvent,
+    TeamEvent,
     TextDeltaAgentEvent,
     ThinkingDeltaAgentEvent,
     ToolResultEvent,
@@ -323,7 +324,24 @@ class TreeJCodeApp(App[None]):
     def _background_notice(self, event: AgentEvent) -> None:
         if self._shutting_down:
             return
-        if isinstance(event, SubAgentEvent):
+        if isinstance(event, TeamEvent):
+            label = {
+                "team_created": "已创建",
+                "team_deleted": "已解散",
+                "member_idle": "空闲",
+                "member_error": "异常",
+                "message_for_lead": "消息",
+            }.get(event.kind)
+            if label:
+                detail = " ".join(event.message.split())[:160]
+                who = f" · {event.member_name}" if event.member_name else ""
+                self._show_notice(
+                    f"[Team {event.team_name}{who} · {label}] {detail}".strip(),
+                    style="yellow" if event.kind == "member_error" else "dim",
+                )
+            if self._reply is None:
+                self._update_status(self.agent.conversation.total_usage, "Idle")
+        elif isinstance(event, SubAgentEvent):
             detail = f" — {event.message}" if event.message else ""
             self._show_notice(
                 f"[SubAgent {event.agent_type} ({event.task_id}) · {event.status}] "
@@ -352,7 +370,11 @@ class TreeJCodeApp(App[None]):
     def _render_event(self, event: AgentEvent, reply: _Reply) -> None:
         match event:
             case (
-                SessionNoticeEvent() | MemoryUpdatedEvent() | HookExecutionEvent() | SubAgentEvent()
+                SessionNoticeEvent()
+                | MemoryUpdatedEvent()
+                | HookExecutionEvent()
+                | SubAgentEvent()
+                | TeamEvent()
             ):
                 self._background_notice(event)
             case TextDeltaAgentEvent() | ThinkingDeltaAgentEvent():
@@ -473,16 +495,17 @@ class TreeJCodeApp(App[None]):
         reply.tools.clear()
 
     def _update_status(self, usage: TokenUsage, state: ChatState) -> None:
-        active = self.agent.active_worktree_session
+        snapshot = self.agent.live_status_snapshot()
         self.query_one(StatusBar).set_status(
             usage,
             state,
-            mode=self.agent.mode,
-            sandbox=self.agent.sandbox_status.effective_mode,
-            context_tokens=self.agent.estimated_context_tokens,
-            context_window=self.agent.context_window_tokens,
-            compaction_circuit_open=self.agent.compaction_circuit_open,
-            active_worktree=active.worktree_name if active else None,
+            mode=snapshot.mode,
+            sandbox=snapshot.sandbox_status.effective_mode,
+            context_tokens=snapshot.estimated_context_tokens,
+            context_window=snapshot.context_window_tokens,
+            compaction_circuit_open=snapshot.compaction_circuit_open,
+            active_worktree=snapshot.active_worktree_name,
+            team_summary=snapshot.team_summary,
         )
 
     def action_cancel_turn(self) -> None:
