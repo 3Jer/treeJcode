@@ -271,7 +271,45 @@ _SUBAGENT_ENV_FIELDS = {
 }
 
 
+class WorktreeConfig(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    enabled: bool = True
+    worktree_dir_name: str = "worktrees"
+    stale_days: int = Field(default=7, ge=0, le=365)  # 0 disables startup stale cleanup
+    symlink_directories: tuple[str, ...] = ("node_modules", ".venv", "venv", "vendor")
+    copy_ignored_files: tuple[str, ...] = ()
+    max_copy_file_bytes: int = Field(default=1_048_576, ge=1024)  # 1 MiB per file
+    max_copy_files: int = Field(default=50, ge=0, le=500)
+    git_timeout_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
+
+    @field_validator("worktree_dir_name")
+    @classmethod
+    def normalize_dir_name(cls, value: str) -> str:
+        name = value.strip()
+        if not name or "/" in name or "\\" in name or name in (".", ".."):
+            raise ValueError("worktree_dir_name must be a single safe directory name")
+        return name
+
+    @field_validator("symlink_directories", "copy_ignored_files", mode="before")
+    @classmethod
+    def split_entries(cls, value: object) -> object:
+        if isinstance(value, str):
+            return tuple(part.strip() for part in value.split(",") if part.strip())
+        return value
+
+
+_WORKTREE_ENV_FIELDS = {
+    "enabled": "TREEJCODE_WORKTREE_ENABLED",
+    "stale_days": "TREEJCODE_WORKTREE_STALE_DAYS",
+    "symlink_directories": "TREEJCODE_WORKTREE_SYMLINK_DIRS",
+    "copy_ignored_files": "TREEJCODE_WORKTREE_COPY_FILES",
+    "git_timeout_seconds": "TREEJCODE_WORKTREE_GIT_TIMEOUT",
+}
+
+
 class AppConfig(BaseModel):
+    worktree: WorktreeConfig = Field(default_factory=WorktreeConfig)
     subagents: SubAgentConfig = Field(default_factory=SubAgentConfig)
     hooks: HookConfig = Field(default_factory=HookConfig)
     skills: SkillConfig = Field(default_factory=SkillConfig)
@@ -311,6 +349,13 @@ class AppConfig(BaseModel):
             field: settings[key] for field, key in _SECURITY_ENV_FIELDS.items() if key in settings
         }
         return cls(
+            worktree=WorktreeConfig.model_validate(
+                {
+                    field: settings[key]
+                    for field, key in _WORKTREE_ENV_FIELDS.items()
+                    if key in settings
+                }
+            ),
             subagents=SubAgentConfig.model_validate(
                 {
                     field: settings[key]
