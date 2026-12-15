@@ -4,6 +4,7 @@ import asyncio
 import os
 import re
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
@@ -32,7 +33,13 @@ from .models import (
 )
 from .session_store import load_worktree_session, save_worktree_session
 from .setup import dependency_targets, perform_post_creation_setup
-from .slug import branch_name_for_slug, flatten_slug, generate_agent_slug, is_ephemeral_slug
+from .slug import (
+    branch_name_for_slug,
+    flatten_slug,
+    generate_agent_slug,
+    generate_team_slug,
+    is_ephemeral_slug,
+)
 
 
 def _ephemeral_marker(anchor: RepoAnchor, path: Path) -> Path:
@@ -201,8 +208,16 @@ class WorktreeManager:
             return wt
 
     async def create_ephemeral_worktree(self, *, base_ref: str = "HEAD") -> Worktree:
+        return await self._allocate(generate_agent_slug, base_ref)
+
+    async def create_team_worktree(
+        self, team_name: str, member_name: str, *, base_ref: str = "HEAD"
+    ) -> Worktree:
+        return await self._allocate(lambda: generate_team_slug(team_name, member_name), base_ref)
+
+    async def _allocate(self, generate: Callable[[], str], base_ref: str) -> Worktree:
         for _ in range(10):
-            name = generate_agent_slug()
+            name = generate()
             if name in self._active:
                 continue
             try:
