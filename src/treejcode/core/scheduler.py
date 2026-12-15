@@ -67,7 +67,11 @@ async def execute_tool_batches(
             start = time.monotonic()
             # Delegated loops time each child tool separately. A parent deadline
             # would also expire while the child is waiting for a human decision.
-            timeout = None if call.name in ("LoadSkill", "Agent") else config.tool_timeout_seconds
+            timeout = (
+                None
+                if call.name in ("LoadSkill", "Agent", "TeamWait")
+                else config.tool_timeout_seconds
+            )
             try:
                 result = (
                     await work() if timeout is None else await asyncio.wait_for(work(), timeout)

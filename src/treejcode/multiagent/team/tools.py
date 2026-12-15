@@ -145,12 +145,9 @@ async def _execute(
     if name == "SendMessage":
         await m.send_message(caller, **p)
         return "Message sent"
-    owners = frozenset({"lead", *(member.name for member in m.members)})
     if name == "TaskCreate":
-        return asdict(await m.board.create_task(**p, valid_owners=owners))
+        return asdict(await m.board.create_task(**p))
     if name == "TaskUpdate":
-        if p.get("owner") is not None and p["owner"] not in owners:
-            raise TeamError("Unknown owner")
         return asdict(await m.board.update_task(**p, caller=caller))
     if "task_id" in p:
         return asdict(m.board.get_task(p["task_id"]))

@@ -35,6 +35,10 @@ class TeammateSession:
         self._closing = False
         self.task: asyncio.Task[str]
 
+    @property
+    def active(self) -> bool:
+        return not self._closing and not self.cancel.is_set()
+
     def start(self, prompt: str) -> None:
         self.task = asyncio.create_task(self._loop(prompt), name=f"teammate:{self.info.name}")
 
@@ -71,8 +75,9 @@ class TeammateSession:
                 pending = self.bus.take_all_unread(self.info.name)
                 if pending and self.info.wake_count < self.manager.config.max_wakes_per_teammate:
                     self.info.wake_count += 1
-                    self.info.status = "working"
-                    self.manager.emit("member_working", self.info.name)
+                    if self.info.status != "working":
+                        self.info.status = "working"
+                        self.manager.emit("member_working", self.info.name)
                     await self._execute_turn(format_messages(pending))
                     continue
                 self.info.status = "idle"

@@ -46,3 +46,33 @@ async def test_tools(team, tmp_path):
     assert (await m.wait()).messages[0].sender == "alice"
     assert "T1" in await m.stop("alice")
     assert m.board.get_task("T1").status == "pending"
+
+
+async def test_no_assignment_to_retiring_teammate(team, tmp_path, monkeypatch):
+    import asyncio
+
+    m, r = team
+    await m.spawn("a", "go")
+    await m.spawn("b", "go")
+    await m.board.create_task(title="job")
+    await m.board.update_task("T1", caller="a", claim=True)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def cleanup(name, wt):
+        entered.set()
+        await release.wait()
+        return ""
+
+    monkeypatch.setattr(m, "_cleanup", cleanup)
+    stop = asyncio.create_task(m.stop("a"))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        update = next(t for t in r.children["b"].spec.extra_tools if t.name == "TaskUpdate")
+        result = await update.execute(
+            dict(task_id="T1", status="in_progress", owner="a"), ToolContext(tmp_path)
+        )
+    finally:
+        release.set()
+        await stop
+    assert result.is_error and m.board.get_task("T1").owner is None
