@@ -78,3 +78,55 @@ async def test_git_changes_and_retry(git_repo, monkeypatch):
     monkeypatch.setattr(ops, "_run_git", transient)
     await ops.remove_git_worktree(root, path, branch, timeout=2)
     assert not path.exists() and not await git(root, "branch", "--list", branch)
+
+
+async def test_setup(git_repo):
+    from treejcode.config import SecurityConfig, WorktreeConfig
+    from treejcode.worktree.git_ops import resolve_repo_anchor
+    from treejcode.worktree.setup import perform_post_creation_setup
+
+    root, git = git_repo
+    project = root / ".treejcode"
+    project.mkdir()
+    files = [
+        ".treejcode/permissions.local.json",
+        ".treejcode/config.local.yaml",
+        ".treejcode/config.local.yml",
+        "TREEJCODE.local.md",
+    ]
+    for f in files:
+        (root / f).write_text("local")
+    (root / ".gitignore").write_text("*.dat\n.env\nnode_modules\n")
+    (root / ".worktreeinclude").write_text("# settings\n\na.dat\n")
+    (root / "node_modules").mkdir()
+    (root / "vendor").symlink_to(root.parent)
+    (root / ".husky").mkdir()
+    (root / ".env").touch()
+    (root / "0.dat").symlink_to(root / ".env")
+    for name in ("a", "b", "c", "large"):
+        (root / (name + ".dat")).write_text(name * 1000)
+    anchor = await resolve_repo_anchor(root, timeout=2)
+    cfg = WorktreeConfig(
+        copy_ignored_files=("b.dat", "c.dat", "large.dat", "0.dat"),
+        max_copy_file_bytes=1024,
+        max_copy_files=2,
+    )
+    for index in range(2):
+        path = project / "worktrees" / str(index)
+        await git(root, "worktree", "add", "-b", f"worktree-{index}", str(path))
+        if index:
+            (path / ".treejcode").symlink_to(root.parent)
+            await git(root, "config", "core.hooksPath", "other")
+        targets = await perform_post_creation_setup(anchor, path, SecurityConfig(), cfg)
+        assert targets == (root / "node_modules",)
+        assert (path / "node_modules").resolve() == root / "node_modules"
+        assert not (path / "vendor").exists()
+        assert not (path / ".env").exists()
+        assert sorted(f.name for f in path.glob("*.dat")) == ["a.dat", "b.dat"]
+        assert not (root.parent / "config.local.yaml").exists()
+        if not index:
+            assert all((path / f).read_text() == "local" for f in files)
+        hooks = root / ("other" if index else ".husky")
+        assert await git(path, "config", "--worktree", "--get", "core.hooksPath") == str(hooks)
+    assert await git(root, "config", "--local", "--get", "core.hooksPath") == "other"
+    assert (root / ".git/info/exclude").read_text().splitlines().count(".treejcode/worktrees/") == 1
