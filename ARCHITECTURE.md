@@ -1,6 +1,6 @@
 # ARCHITECTURE.md — treeJcode 全局架构与跨对话交接文档
 
-> **定位**：本文档是 `treeJcode`（14 模块 Python Coding Agent，`v2.0` → `v15.0`）的**全局唯一架构蓝图与跨对话上下文交接入口**。
+> **定位**：本文档是 `treeJcode`（14 模块 Python Coding Agent，`v2.0` → `v15.0`，含 `v15.1` 评测扩展）的**全局唯一架构蓝图与跨对话上下文交接入口**。
 > 每开启一个新章节对话时，先读本文档与 [`AGENTS.md`](./AGENTS.md)，即可立即对齐全局分层、架构红线、当前进度与已有代码接口。
 
 ---
@@ -44,9 +44,11 @@
 | **L5 多 Agent 与并行隔离** | `v13.0` | ✅ | SubAgent 子任务分发 | `Agent` + `TaskOutput` 工具、定义式专家（3 级发现 + 6 层漏斗 + 4 内置专家 + 模型别名）与 Fork 式（4 重字节一致 Prompt Cache 保活 + `depth <= 2` 防递归）、Fail-Closed `dontAsk` 模式、`HookEngine.fork_for_subagent()` + `SubAgentHookRunner` 接通 `v12` `agent` Hook、`/agents` | `文档/ch13.md` | [`v13.0-subagents.md`](./docs/specs/v13.0-subagents.md) |
 | | `v14.0` | ✅ | Git Worktree 并行隔离 | 补齐安全层文件系统维度隔离：`WorktreeManager`、Slug 安全校验（`/` → `+`）、无交互 `git worktree` + 快速恢复、创建后设置（本地配置复制/`core.hooksPath`/大目录软链）、无 `chdir` 显式 `cwd` 切换与 `worktree_session.json`（对接 `--resume`）、3 层 Fail-Closed 清理、接通 SubAgent `isolation: "worktree"` 与 `/worktree` | `文档/ch14.md` | [`v14.0-worktree.md`](./docs/specs/v14.0-worktree.md) |
 | | `v15.0` | ✅ | 多 Agent 团队协作 | 进程内常驻队友、按消息唤醒、共享任务 DAG、九个独立工具、可选 Worktree 隔离、`TeamWait`、`/team` 与 TUI 后台通知 | `文档/ch15.md` | [`v15.0-teams.md`](./docs/specs/v15.0-teams.md) |
+| **入口扩展** | `v15.1` | ✅ | 无界面评测 CLI | `treejcode run` 单提示执行，按行导出兼容 PrismEval 的本地 JSONL 轨迹 | 本文 §6.1 | [`v15.1-headless-eval-cli.md`](./docs/specs/v15.1-headless-eval-cli.md) |
 
 > **说明**：
 > - `v2.0`–`v15.0` 已合入本地 `main`（v15 实现提交 `d541767`），离线回归 827 项通过。
+> - `v15.1` 已在本地分支实现并通过 864 项离线测试，其中新增 36 项无界面测试和 1 项依赖边界检查。
 > - 跨章刻意延后的非阻塞增强项（如 `v6` macOS/Windows OS 沙箱与 `.env` 读取脱敏、`v7` Streamable HTTP / MCP Resources & Prompts / `/mcp` 命令、`v8` L1 microcompact、`v12` 扩展 Hook 事件等）统一在各章 `问题/chX.md` 以 `🟡`/`⏳` 追踪，不阻塞主线版本推进。
 
 ---
@@ -59,7 +61,8 @@
 src/treejcode/
 ├── __init__.py         # ✅ v2.0: 包版本号
 ├── _disk.py            # ✅ v9.0+: 安全路径检查、普通文件/链接校验、抗取消 finish_io()
-├── cli.py              # ✅ v2.0–v15.0: CLI 入口 (`uv run treejcode`) 与全链路依赖装配
+├── cli.py              # ✅ v2.0–v15.1: 分派 run、延迟加载 TUI、装配交互会话
+├── headless.py         # ✅ v15.1: 单提示执行、非交互权限与 JSONL 事件导出
 ├── config.py           # ✅ v2.0–v15.0: AppConfig 及 12 个子配置模型 (.env + 环境变量)
 ├── llm/                # ✅ v2.0–v13.0: LLMClient 协议、httpx 手写 SSE、Anthropic/OpenAI 适配、Prompt Cache、FakeLLMClient
 ├── session/            # ✅ v2.0–v13.0: ContentBlock/Message/TokenUsage、ConversationManager、JSONL WAL 持久化与崩溃修复
@@ -85,7 +88,7 @@ src/treejcode/
 
 1. **全链路 `asyncio`**：所有 HTTP 流、TUI、子进程（`Bash`/Hook/Git）、MCP、SubAgent、Team 全部异步化；阻塞型磁盘/YAML 操作统一经 `asyncio.to_thread` 或 `_disk.finish_io` 卸载，严禁在事件循环中调用同步网络 I/O（`requests`、同步 `httpx.Client`）或阻塞子进程。
 2. **Engine / UI 严格解耦与单向分层**（由 [`tests/core/test_boundaries.py`](./tests/core/test_boundaries.py) AST 单测自动守护）：
-   - 全部 12 个非 UI 包（`llm/`、`session/`、`tools/`、`core/`、`security/`、`mcp/`、`memory/`、`commands/`、`skills/`、`hooks/`、`multiagent/`、`worktree/`）**绝不允许** `import` `ui/` 或 `textual`；
+   - 全部 12 个非 UI 包（`llm/`、`session/`、`tools/`、`core/`、`security/`、`mcp/`、`memory/`、`commands/`、`skills/`、`hooks/`、`multiagent/`、`worktree/`）及入口模块 `headless.py` **绝不允许** `import` `ui/` 或 `textual`；
    - 反向亦然：`ui/` **绝不允许**直接 `import` `llm/`（`LLMClient`/`StreamEvent`/`StreamTurnAccumulator`），仅消费 `AgentLoop` 产出的类型化异步事件流（`AsyncIterator[AgentEvent]`）与 `commands/`（`UIController` 协议）；
    - 核心层内部遵守单向依赖：`tools/` ↛ `security/`/`core/`，`security/` ↛ `llm/`/`core/`，`session/` ↛ `core/`/`memory/`，`commands/`/`skills/`/`hooks/`/`multiagent/` ↛ `llm/`，`multiagent/` ↛ `core.agent_loop`（经 `ChildAgentRunner` 与 `PersistentAgentRunner` 依赖反转，含 `multiagent/team/`）。`worktree/` 只使用标准库、配置和 `_disk`，不得依赖引擎、编排、提示或 UI 层。
 3. **无全局运行时状态 & 严禁 `os.chdir()`**：核心、工具、安全与 Worktree 逻辑严禁使用模块级全局可变单例、`os.chdir()` 或隐式 `os.getcwd()`/`Path.cwd()`；仅 `cli.py` 在启动时读取一次 `Path.cwd()`，其余全链路显式传入 `cwd` / `ToolContext` / 配置与管理器实例，确保 `v13.0` SubAgent、`v14.0` Git Worktree 与 `v15.0` Agent Team 并发安全。
@@ -113,17 +116,22 @@ src/treejcode/
   uv run ruff check src tests
   uv run ruff format --check src tests
   uv run treejcode                         # 支持 --sessions / --resume [ID] / --no-session / --no-hooks
+  uv run treejcode run --prompt-file task.txt --output-jsonl traces/events.jsonl --cwd ./repo
   ```
 
 ---
 
-## 6. 当前已落地核心接口速查（截至 `v15.0`，实现提交 `d541767`，分支 `main`）
+## 6. 当前已落地核心接口速查（截至 `v15.1`）
 
 > 团队功能的接口和生命周期见第 6.8 节。
 
-### 6.1 配置与入口（`config.py`、`cli.py`、`_disk.py`）
+### 6.1 配置与入口（`config.py`、`cli.py`、`headless.py`、`_disk.py`）
 - `AppConfig`：聚合 12 个子配置 —— `llm: LLMConfig`、`agent: AgentConfig`、`security: SecurityConfig`、`mcp: MCPSettings`、`compaction: CompactionConfig`、`session: SessionConfig`、`memory: MemoryConfig`、`skills: SkillConfig`、`hooks: HookConfig`、`subagents: SubAgentConfig`、`worktree: WorktreeConfig`、`team: TeamConfig`；`AppConfig.from_env()` 读取 `.env` + 环境变量（不污染 `os.environ`），并自动对齐 `mcp.context_window_tokens` 与 `llm.context_window_tokens`。
-- `cli.py`：`main(argv=None)` 解析 `--sessions` / `--resume [SESSION_ID]` / `--no-session` / `--no-hooks`，仅此处调用一次 `Path.cwd()`，装配 `LLMClient`、`OsSandbox`、`SessionManager`、`MemoryStore`/`MemoryCoordinator`、`ToolRegistry`、`MCPManager`、`AgentLoop` 与 `TreeJCodeApp`。
+- **入口分派**　`cli.main(argv=None)` 在首个参数为 `run` 时进入无界面模式，全程不导入 `treejcode.ui` 和 Textual。原有 `--sessions`、`--resume [SESSION_ID]`、`--no-session`、`--no-hooks` 保持原语义。交互分支读取一次 `Path.cwd()` 并在启动 TUI 时导入 `TreeJCodeApp`。
+- **单次执行**　`headless.run_headless(options: HeadlessRunOptions, app_config: AppConfig, *, client: LLMClient | None = None) -> int` 为异步入口。`--prompt-file` 指定非空 UTF-8 文本，`--output-jsonl` 指定覆盖写入的文件（自动创建父目录），`--cwd` 指定现有工作目录。输入输出路径相对于启动目录解析，工具和 MCP 使用显式工作目录。CLI 在一个 `asyncio.run()` 内完成初始化、事件消费和关闭，收到 SIGINT 或 SIGTERM 时取消任务并等待清理。
+- **评测默认值**　关闭交互审批、会话持久化和自动记忆提取。`--enable-session` 将会话写入主仓库（非 Git 时为工作目录）。`--no-memory` 显式保留默认行为。`--no-mcp` 和 `--no-hooks` 分别禁用 MCP 和 Hook。`--model`、`--max-iterations`（正整数）、`--permission-mode` 优先于配置，未显式传入权限模式且进程环境中没有 `TREEJCODE_PERMISSION_MODE` 时采用 `dontAsk`，仅在 `.env` 中设置不会放开权限。
+- **轨迹契约**　`HeadlessEventRecorder` 为每行附加 UTC 时间戳并立即刷新。按轮写入 `turn_start`、`llm_response` 和每次调用的 `tool_result`。引擎在工具分批启动前提交助手消息，因此记录器在 `TurnCompleteEvent` 时读取该消息的完整调用列表。模型延迟使用单调时钟，工具延迟来自 `duration_ms`，用量包含 `cache_read_tokens` 和 `cache_write_tokens`。压缩结果和子代理状态分别写为 `compact_event` 和 `subagent`。末行 `final` 包含终止原因、轮数、最终文本与累计用量。完成返回 0，运行失败、达到限制或取消返回 1，参数、配置或输入无效及缺少密钥返回 2。
+- **诊断与脱敏**　无界面运行期间抑制当前任务及其子任务的 Hook 和 MCP 原始日志，避免子进程输出泄露凭据。轨迹对配置的 API 密钥和与进程环境匹配的 `名称=值` 文本做替换。轨迹仍包含模型推理和工具内容，应按工作区数据管理。
 - `_disk.py`：`check_directory(cwd, directory)`、`is_private_file(path)`、`check_open_file(fd)`、`async finish_io(operation)`（抗取消保护原子写盘）。
 
 ### 6.2 LLM 与会话层（`llm/`、`session/`）
