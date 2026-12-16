@@ -2,15 +2,19 @@
 
 import argparse
 import asyncio
+import signal
 import sys
+import threading
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from types import FrameType
 
 from pydantic import ValidationError
 
 from treejcode.config import AppConfig
 from treejcode.core import AgentLoop
+from treejcode.headless import HeadlessRunOptions, run_headless
 from treejcode.llm.base import create_llm_client
 from treejcode.mcp import MCPManager
 from treejcode.memory import MemoryCoordinator, MemoryStore
@@ -18,13 +22,80 @@ from treejcode.security.os_sandbox import OsSandbox
 from treejcode.session import InvalidSessionIdError, SessionManager
 from treejcode.session.manager import ConversationManager
 from treejcode.tools import ToolContext, ToolRegistry, setup_default_tools
-from treejcode.ui.app import TreeJCodeApp
 from treejcode.worktree import WorktreeError
 from treejcode.worktree.git_ops import resolve_repo_anchor
 
 
+async def _run_once(options: HeadlessRunOptions) -> int:
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+    previous = {}
+    interrupted = False
+
+    def interrupt(signum: int, frame: FrameType | None) -> None:
+        nonlocal interrupted
+        if task is not None and not interrupted:
+            interrupted = True
+            loop.call_soon_threadsafe(task.cancel)
+
+    try:
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                previous[sig] = signal.signal(sig, interrupt)
+        try:
+            config = await asyncio.to_thread(AppConfig.from_env)
+        except (ValidationError, OSError, ValueError):
+            print("Invalid treeJcode configuration.", file=sys.stderr)
+            return 2
+        return await run_headless(options, config)
+    except asyncio.CancelledError:
+        return 1
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def _run_command(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(prog="treejcode run", allow_abbrev=False)
+    parser.add_argument("--prompt-file", type=Path, required=True, help="UTF-8 prompt file")
+    parser.add_argument("--output-jsonl", type=Path, required=True, help="Trace file to overwrite")
+    parser.add_argument("--cwd", type=Path, required=True, help="Working directory for tools")
+    parser.add_argument("--model")
+    parser.add_argument(
+        "--permission-mode",
+        choices=("default", "acceptEdits", "plan", "dontAsk", "bypassPermissions"),
+        help="Non-interactive permission mode (default: dontAsk)",
+    )
+    parser.add_argument("--max-iterations", type=int)
+    parser.add_argument("--no-hooks", action="store_true")
+    parser.add_argument("--no-mcp", action="store_true")
+    parser.add_argument(
+        "--no-memory",
+        action="store_true",
+        default=True,
+        help="Memory extraction is always disabled in headless mode",
+    )
+    parser.add_argument("--enable-session", action="store_true", help="Persist this session")
+    try:
+        args = parser.parse_args(argv)
+        if args.max_iterations is not None and args.max_iterations < 1:
+            parser.error("--max-iterations must be positive")
+    except SystemExit as exc:
+        return int(exc.code or 0)
+    return asyncio.run(_run_once(HeadlessRunOptions(**vars(args))))
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="treejcode", allow_abbrev=False)
+    if argv is None:
+        argv = sys.argv[1:]
+    if argv and argv[0] == "run":
+        return _run_command(argv[1:])
+
+    parser = argparse.ArgumentParser(
+        prog="treejcode",
+        allow_abbrev=False,
+        epilog="For a single headless prompt, see treejcode run --help.",
+    )
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--sessions", action="store_true", help="List saved sessions and exit")
     modes.add_argument(
@@ -88,6 +159,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         fallback = f"{config.provider.upper()}_API_KEY"
         print(f"Set TREEJCODE_API_KEY or {fallback} in the environment or .env.", file=sys.stderr)
         return 2
+
+    from treejcode.ui.app import TreeJCodeApp
 
     client = create_llm_client(config)
     sandbox = OsSandbox(app_config.security)

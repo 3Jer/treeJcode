@@ -3,7 +3,7 @@
 This file governs all AI coding agents (including Codex + Superpowers) working in `treeJcode`.
 
 ## 1. Project Overview
-`treeJcode` is a modular Python Coding Agent built incrementally across 14 milestone versions (`v2.0` → `v15.0`).
+`treeJcode` is a modular Python Coding Agent built incrementally across 14 milestone versions (`v2.0` → `v15.0`), with a `v15.1` headless evaluation extension.
 See `ARCHITECTURE.md` at the repository root for the full 5-layer roadmap, module boundaries, current milestone status, and implemented interface contracts.
 
 ## 2. Tech Stack & Commands
@@ -24,6 +24,8 @@ uv run ruff check src tests          # lint check
 uv run ruff format --check src tests # format check
 uv run treejcode                     # launch TUI (also --sessions, --resume [ID], --no-session, --no-hooks)
 ```
+
+For a single headless run, use `uv run treejcode run --prompt-file task.txt --output-jsonl traces/events.jsonl --cwd ./repo`. Keep `headless.py` free of UI and Textual imports. Only load `TreeJCodeApp` in the interactive CLI branch. Headless runs default to non-interactive `dontAsk`, no session persistence and no memory extraction.
 
 ## 3. Working with Notes, Specs & Superpowers
 - **Design / Spec phase (per chapter)**: The user writes study content in `coding agent/笔记/ch<N>.md` (not a first-draft design). The architecture agent reads `ARCHITECTURE.md`, `AGENTS.md`, `coding agent/文档/ch<N>.md`, and `coding agent/笔记/ch<N>.md`, drafts the first-version design framework (`# 设计框架` / `## 第一版`) along with edge cases/trade-offs for brainstorming, and once approved appends it to the end of `coding agent/笔记/ch<N>.md`, archives pitfalls in `coding agent/问题/ch<N>.md`, and writes `docs/specs/v<N>.0-<slug>.md`.

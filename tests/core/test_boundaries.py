@@ -26,6 +26,7 @@ _PACKAGE = Path(__file__).resolve().parents[2] / "src" / "treejcode"
             },
         ),
         ("core", {"treejcode.ui", "textual", "ui"}),
+        ("headless.py", {"treejcode.ui", "textual", "ui"}),
         (
             "worktree",
             {"textual"}
@@ -82,7 +83,8 @@ _PACKAGE = Path(__file__).resolve().parents[2] / "src" / "treejcode"
     ],
 )
 def test_layers_only_import_their_side_of_the_engine_boundary(layer, forbidden):
-    paths = tuple((_PACKAGE / layer).rglob("*.py"))
+    root = _PACKAGE / layer
+    paths = (root,) if root.is_file() else tuple(root.rglob("*.py"))
     assert paths
     for path in paths:
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):

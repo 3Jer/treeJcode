@@ -105,7 +105,7 @@ def test_main_wires_agent_config_and_default_tools(
         }
 
     monkeypatch.setattr(cli, "create_llm_client", create_client)
-    monkeypatch.setattr(cli.TreeJCodeApp, "run", run)
+    monkeypatch.setattr("treejcode.ui.app.TreeJCodeApp.run", run)
 
     assert cli.main() == 0
     assert len(launched) == 1
@@ -138,7 +138,7 @@ def test_cli_passes_same_sandbox_to_tools_and_interactive_agent(monkeypatch):
     monkeypatch.setattr(cli, "setup_default_tools", setup)
     monkeypatch.setattr(cli, "AgentLoop", agent)
     monkeypatch.setattr(
-        cli, "TreeJCodeApp", lambda agent: type("App", (), {"run": lambda self: None})()
+        "treejcode.ui.app.TreeJCodeApp", lambda agent: type("App", (), {"run": lambda self: None})()
     )
 
     assert cli.main() == 0
@@ -170,7 +170,7 @@ def test_main_wires_workspace_mcp_and_context_budget(monkeypatch, local_mcp_serv
         asyncio.run(complete())
 
     monkeypatch.setattr(cli, "create_llm_client", lambda _: client)
-    monkeypatch.setattr(cli.TreeJCodeApp, "run", run)
+    monkeypatch.setattr("treejcode.ui.app.TreeJCodeApp.run", run)
     assert cli.main() == 0
 
 
@@ -203,7 +203,7 @@ def test_session_cli(tmp_path, monkeypatch, capsys):
 
         asyncio.run(initialize())
 
-    monkeypatch.setattr(cli.TreeJCodeApp, "run", run)
+    monkeypatch.setattr("treejcode.ui.app.TreeJCodeApp.run", run)
     now = 1_800_000_000_000
     monkeypatch.setattr("treejcode.session.persistence.now_ms", lambda: now)
     manager = SessionManager(tmp_path, SecurityConfig(), SessionConfig(), clock=lambda: now)
@@ -251,6 +251,6 @@ def test_cli_hooks(tmp_path, monkeypatch, args, enabled):
     def run(app):
         asyncio.run(app.agent.emit_startup())
 
-    monkeypatch.setattr(cli.TreeJCodeApp, "run", run)
+    monkeypatch.setattr("treejcode.ui.app.TreeJCodeApp.run", run)
     assert cli.main(["--no-session", *args]) == 0
     assert (tmp_path / "launched").exists() is enabled
