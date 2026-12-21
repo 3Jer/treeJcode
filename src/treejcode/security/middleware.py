@@ -22,6 +22,18 @@ from treejcode.security.rules import PermissionConfigError
 from treejcode.tools.base import Tool, ToolContext, ToolNext, ToolResult
 
 
+def _denied(content: str, *, layer: str, reason: str) -> ToolResult:
+    return ToolResult(
+        content=content,
+        is_error=True,
+        metadata={
+            "blocked_by_security": True,
+            "security_layer": layer,
+            "security_reason": reason,
+        },
+    )
+
+
 class PermissionMiddleware:
     """Run the tool only after policy evaluation and any required human approval."""
 
@@ -61,10 +73,11 @@ class PermissionMiddleware:
                 if decision.action == "ask":
                     handler = self._approval_handler or approval_handler
                     if handler is None:
-                        return ToolResult(
-                            content=f"Permission denied: {decision.reason} "
+                        return _denied(
+                            f"Permission denied: {decision.reason} "
                             "(no interactive approval handler available)",
-                            is_error=True,
+                            layer=decision.layer,
+                            reason=decision.reason,
                         )
                     request = PermissionRequest(
                         request_id=uuid4().hex,
@@ -85,15 +98,20 @@ class PermissionMiddleware:
                             or current.rewritten_params != decision.rewritten_params
                             or current.out_of_sandbox != decision.out_of_sandbox
                         ):
-                            return ToolResult(
-                                content="Permission denied: file target changed during approval.",
-                                is_error=True,
+                            return _denied(
+                                "Permission denied: file target changed during approval.",
+                                layer="toctou",
+                                reason="file target changed during approval",
                             )
                     error = await self._apply_choice(choice, decision)
                     if error is not None:
                         return error
         if decision.action == "deny":
-            return ToolResult(content=f"Permission denied: {decision.reason}", is_error=True)
+            return _denied(
+                f"Permission denied: {decision.reason}",
+                layer=decision.layer,
+                reason=decision.reason,
+            )
         effective = decision.rewritten_params if decision.rewritten_params is not None else params
         if (
             tool.name in SEARCH_TOOLS
@@ -119,8 +137,10 @@ class PermissionMiddleware:
         self, choice: ApprovalChoice, decision: PermissionDecision
     ) -> ToolResult | None:
         if choice not in ("allow_once", "allow_always"):
-            return ToolResult(
-                content=f"Permission denied by user: {decision.reason}", is_error=True
+            return _denied(
+                f"Permission denied by user: {decision.reason}",
+                layer=decision.layer,
+                reason=decision.reason,
             )
         if choice == "allow_always" and decision.suggested_rule is not None:
             save = asyncio.create_task(

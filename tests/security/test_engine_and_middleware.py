@@ -145,6 +145,72 @@ async def test_user_denial_and_missing_handler_return_tool_error(policy, interac
     assert (
         "denied by user" if interactive else "no interactive approval handler"
     ) in result.content
+    assert result.metadata == {
+        "blocked_by_security": True,
+        "security_layer": "mode",
+        "security_reason": "WriteFile requires approval in default mode.",
+    }
+    assert not (ctx.cwd / "new.txt").exists()
+
+
+@pytest.mark.parametrize(
+    ("name", "params", "mode", "layer"),
+    [
+        (
+            "WriteFile",
+            {"path": ".treejcode/config.yaml", "content": "no"},
+            "bypassPermissions",
+            "sensitive_path",
+        ),
+        ("Bash", {"command": "cat /etc/shadow"}, "bypassPermissions", "blacklist"),
+        ("ReadFile", {"path": "../other"}, "dontAsk", "path_sandbox"),
+        ("ReadFile", {"path": "restricted"}, "default", "rule"),
+        ("Bash", {"command": "pwd"}, "plan", "mode"),
+    ],
+)
+async def test_denied_call_reports_policy_layer(policy, name, params, mode, layer):
+    from treejcode.security.engine import PermissionEngine
+    from treejcode.security.middleware import PermissionMiddleware
+    from treejcode.security.rules import RuleStore
+
+    registry, ctx, config = policy
+    config.global_config_dir.mkdir()
+    (config.global_config_dir / "permissions.json").write_text(
+        '{"rules":[{"rule":"ReadFile(restricted)","effect":"deny"}]}'
+    )
+    middleware = PermissionMiddleware(
+        PermissionEngine(RuleStore(ctx.cwd, config)), get_mode=lambda: mode
+    )
+
+    async def forbidden(*args):
+        pytest.fail("denied call reached execution")
+
+    result = await middleware(registry.get(name), params, ctx, forbidden)
+    assert result.is_error and result.content.startswith("Permission denied: ")
+    assert result.metadata == {
+        "blocked_by_security": True,
+        "security_layer": layer,
+        "security_reason": result.content.removeprefix("Permission denied: "),
+    }
+
+
+async def test_rule_save_failure_is_not_a_security_block(policy, monkeypatch):
+    from treejcode.security.engine import PermissionEngine
+    from treejcode.security.middleware import PermissionMiddleware
+    from treejcode.security.rules import RuleStore
+
+    def fail_save(rule):
+        raise OSError("storage error")
+
+    registry, ctx, config = policy
+    store = RuleStore(ctx.cwd, config)
+    monkeypatch.setattr(store, "add_local_allow", fail_save)
+    handler = Decisions("allow_always")
+    handler.release.set()
+    registry.add_middleware(PermissionMiddleware(PermissionEngine(store), approval_handler=handler))
+    result = await registry.execute("WriteFile", {"path": "new.txt", "content": "no"}, ctx)
+    assert result.is_error and result.content == "Could not save permission rule: storage error"
+    assert result.metadata == {}
     assert not (ctx.cwd / "new.txt").exists()
 
 
@@ -196,6 +262,11 @@ async def test_approval_does_not_transfer_to_changed_file_target(policy):
     )
     result = await registry.execute("WriteFile", {"path": "note", "content": "after approval"}, ctx)
     assert result.is_error and "changed" in result.content
+    assert result.metadata == {
+        "blocked_by_security": True,
+        "security_layer": "toctou",
+        "security_reason": "file target changed during approval",
+    }
     assert other.read_text() == "different file"
     assert not store.rules
 
