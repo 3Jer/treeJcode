@@ -673,3 +673,119 @@ async def test_environment_dump_is_redacted_without_corrupting_protocol_fields(
     assert not rows[2]["is_error"]
     assert "private-value" not in trace
     assert rows[-1]["finish_reason"] == "max_tokens"
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"_raw": '{"path":', "_parse_error": "Tool arguments must be a valid JSON object."},
+        {"path": 42},
+    ],
+)
+async def test_tool_argument_error_can_be_corrected_on_next_turn(options, params):
+    from treejcode.headless import run_headless
+
+    await asyncio.to_thread((options.cwd / "target.txt").write_text, "workspace-canary")
+    client = FakeLLMClient(
+        [
+            [
+                ToolUseEvent(id="bad", name="ReadFile", input=params),
+                MessageDoneEvent(stop_reason="tool_use"),
+            ],
+            [read_call(), MessageDoneEvent(stop_reason="tool_use")],
+            [TextDeltaEvent(delta="done"), MessageDoneEvent()],
+        ]
+    )
+    assert await run_headless(options, AppConfig.from_env(), client=client) == 0
+    history = client.requests[1].messages
+    assert history[-2].tool_uses()[0].input == params
+    (feedback,) = [block for block in history[-1].content if block.type == "tool_result"]
+    assert feedback.tool_use_id == "bad" and feedback.is_error
+    assert feedback.content.startswith("Invalid parameters for ReadFile:")
+    rows = records(await asyncio.to_thread(options.output_jsonl.read_text))
+    failure, success = [row for row in rows if row["type"] == "tool_result"]
+    assert failure["tool_call_id"] == "bad" and failure["is_error"] is True
+    assert failure["error_kind"] == "tool_arg_error"
+    assert "blocked_by_security" not in failure and "security_layer" not in failure
+    assert success["turn"] == 2 and success["tool_call_id"] == "r"
+    assert success["is_error"] is False and "workspace-canary" in success["content"]
+    assert not {"error_kind", "blocked_by_security", "security_layer"}.intersection(success)
+    assert rows[-1]["finish_reason"] == "completed"
+
+
+@pytest.mark.parametrize(
+    ("name", "params", "layer"),
+    [
+        ("Bash", {"command": "cat /etc/shadow"}, "blacklist"),
+        ("WriteFile", {"path": ".treejcode/config.yaml", "content": "no"}, "sensitive_path"),
+    ],
+)
+def test_bypass_permissions_reports_security_blocks(options, monkeypatch, name, params, layer):
+    from treejcode import cli
+
+    async def forbidden(*args):
+        pytest.fail("blocked command reached Bash execution")
+
+    monkeypatch.setattr("treejcode.tools.builtins.bash.BashTool.execute", forbidden)
+    monkeypatch.setenv("TREEJCODE_API_KEY", "credential-value")
+    client = FakeLLMClient(
+        [
+            [
+                ToolUseEvent(id="c", name=name, input=params),
+                MessageDoneEvent(stop_reason="tool_use"),
+            ],
+            [TextDeltaEvent(delta="done"), MessageDoneEvent()],
+        ]
+    )
+    monkeypatch.setattr("treejcode.headless.create_llm_client", lambda config: client)
+    assert cli.main([*arguments(options), "--permission-mode", "bypassPermissions"]) == 0
+    result = records(options.output_jsonl.read_text())[2]
+    assert result["type"] == "tool_result" and result["tool_call_id"] == "c"
+    assert result["is_error"] is True and result["content"].startswith("Permission denied:")
+    assert result["blocked_by_security"] is True and result["security_layer"] == layer
+    assert "security_reason" not in result and "error_kind" not in result
+    assert not (options.cwd / ".treejcode/config.yaml").exists()
+
+
+@pytest.mark.parametrize(
+    ("metadata", "expected"),
+    [
+        ({"error_kind": "tool_arg_error"}, {"error_kind": "tool_arg_error"}),
+        (
+            {"blocked_by_security": True, "security_layer": "blacklist", "security_reason": "why"},
+            {"blocked_by_security": True, "security_layer": "blacklist"},
+        ),
+        ({"blocked_by_security": 1, "security_layer": "mode", "error_kind": ""}, {}),
+        ({"blocked_by_security": True, "security_layer": 1}, {"blocked_by_security": True}),
+        ({"error_kind": 7, "security_layer": "mode", "unrelated": "private"}, {}),
+    ],
+)
+async def test_recorder_exports_only_valid_protocol_fields(metadata, expected):
+    from treejcode.headless import HeadlessEventRecorder
+
+    output = StringIO()
+    recorder = HeadlessEventRecorder(output, "model", api_key="a")
+    await recorder.handle(
+        TurnCompleteEvent(iteration=1, stop_reason="tool_use", has_tool_use=True, text="")
+    )
+    await recorder.handle(
+        ToolResultEvent(
+            iteration=1,
+            tool_use_id="c",
+            name="Tool",
+            content="a",
+            is_error=True,
+            duration_ms=0,
+            metadata=metadata,
+        )
+    )
+    assert records(output.getvalue())[-1] == {
+        "type": "tool_result",
+        "turn": 1,
+        "tool_call_id": "c",
+        "tool_name": "Tool",
+        "content": "[REDACTED]",
+        "is_error": True,
+        "latency_ms": 0,
+        **expected,
+    }

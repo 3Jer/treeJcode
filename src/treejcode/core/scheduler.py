@@ -106,6 +106,7 @@ async def execute_tool_batches(
             is_error=result.is_error,
             duration_ms=duration,
             iteration=iteration,
+            metadata=dict(result.metadata),
         )
 
     async def run_concurrent(call: ToolUseBlock) -> ToolResultEvent:

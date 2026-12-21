@@ -2,7 +2,7 @@
 
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from treejcode.session.models import TokenUsage
 
@@ -37,6 +37,7 @@ class ToolResultEvent(BaseModel):
     is_error: bool
     duration_ms: int
     iteration: int
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class PermissionRequestEvent(BaseModel):

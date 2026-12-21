@@ -107,7 +107,16 @@ class HeadlessEventRecorder:
             # Protocol enums must remain parseable even with short local API keys.
             data = {
                 key: val
-                if key in {"finish_reason", "trigger", "strategy", "status"}
+                if key
+                in {
+                    "finish_reason",
+                    "trigger",
+                    "strategy",
+                    "status",
+                    "error_kind",
+                    "blocked_by_security",
+                    "security_layer",
+                }
                 else self._redact(val)
                 for key, val in fields.items()
             }
@@ -173,6 +182,15 @@ class HeadlessEventRecorder:
         turn.results.clear()
 
     async def _result(self, event: ToolResultEvent) -> None:
+        extra: dict[str, Any] = {}
+        error_kind = event.metadata.get("error_kind")
+        if isinstance(error_kind, str) and error_kind:
+            extra["error_kind"] = error_kind
+        if event.metadata.get("blocked_by_security") is True:
+            extra["blocked_by_security"] = True
+            layer = event.metadata.get("security_layer")
+            if isinstance(layer, str) and layer:
+                extra["security_layer"] = layer
         await self._emit(
             "tool_result",
             tool_call_id=event.tool_use_id,
@@ -180,6 +198,7 @@ class HeadlessEventRecorder:
             content=event.content,
             is_error=event.is_error,
             latency_ms=max(0, event.duration_ms),
+            **extra,
         )
         self.mark_turn_start()
 
