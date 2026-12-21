@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from treejcode.llm.base import ErrorEvent, MessageDoneEvent, TextDeltaEvent, ToolUseEvent
@@ -131,8 +133,10 @@ async def test_openai_flushes_interleaved_tool_calls_once_in_index_order(tool_ch
     ]
 
 
-@pytest.mark.parametrize("argument", ["{broken", "[]", "null"])
-async def test_openai_rejects_invalid_tool_arguments(tool_chat, argument):
+@pytest.mark.parametrize(
+    "argument", ['{"path":', "{broken", "[]", "null", '["a", "b"]', '"str"', "123"]
+)
+async def test_openai_recovers_invalid_tool_arguments(tool_chat, argument):
     _, events = await tool_chat(
         "openai",
         [
@@ -143,5 +147,34 @@ async def test_openai_rejects_invalid_tool_arguments(tool_chat, argument):
             "[DONE]",
         ],
     )
+    assert isinstance(events[0], ToolUseEvent)
+    call, done = events
+    detail = {
+        '{"path":': " (Expecting value)",
+        "{broken": " (Expecting property name enclosed in double quotes)",
+    }.get(argument, "")
+    assert call.input == {
+        "_raw": argument,
+        "_parse_error": f"Tool arguments must be a valid JSON object{detail}.",
+    }
+    assert isinstance(done, MessageDoneEvent)
+
+    history = Message(
+        role="assistant", content=[ToolUseBlock(id=call.id, name=call.name, input=call.input)]
+    )
+    payload, _ = await tool_chat("openai", ["[DONE]"], messages=[history])
+    arguments = payload["messages"][0]["tool_calls"][0]["function"]["arguments"]
+    assert json.loads(arguments) == call.input
+
+
+async def test_openai_blank_arguments_are_empty(tool_chat):
+    call = {"index": 0, "id": "a", "function": {"name": "Glob", "arguments": " "}}
+    _, events = await tool_chat("openai", [_choice(call), "[DONE]"])
+    assert events[0] == ToolUseEvent(id="a", name="Glob", input={}, block_index=2)
+
+
+@pytest.mark.parametrize("frame", ["{broken", "[]"])
+async def test_openai_rejects_invalid_sse_frame(tool_chat, frame):
+    _, events = await tool_chat("openai", [frame])
     assert len(events) == 1
     assert isinstance(events[0], ErrorEvent)

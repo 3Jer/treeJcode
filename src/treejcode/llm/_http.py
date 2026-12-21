@@ -102,6 +102,25 @@ def _decode_object(data: str) -> dict[str, Any]:
     return chunk
 
 
+def _decode_tool_arguments(raw: str) -> dict[str, Any]:
+    """Decode tool call JSON arguments without aborting the stream on malformed payloads."""
+    if not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        return {
+            "_raw": raw,
+            "_parse_error": f"Tool arguments must be a valid JSON object ({exc.msg}).",
+        }
+    if not isinstance(parsed, dict):
+        return {
+            "_raw": raw,
+            "_parse_error": "Tool arguments must be a valid JSON object.",
+        }
+    return parsed
+
+
 def _error_message(payload: object, fallback: str) -> str:
     if isinstance(payload, dict):
         error = payload.get("error", payload)

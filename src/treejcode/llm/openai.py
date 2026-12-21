@@ -9,7 +9,12 @@ from typing import Any
 
 import httpx
 
-from treejcode.llm._http import HTTPStreamingClient, _decode_object, stream_error
+from treejcode.llm._http import (
+    HTTPStreamingClient,
+    _decode_object,
+    _decode_tool_arguments,
+    stream_error,
+)
 from treejcode.llm.base import (
     LLMError,
     MessageDoneEvent,
@@ -120,7 +125,7 @@ def _tool_events(pending: dict[int, _PendingTool]) -> Iterator[ToolUseEvent]:
         yield ToolUseEvent(
             id=tool.id,
             name=tool.name,
-            input=_decode_object(raw) if raw else {},
+            input=_decode_tool_arguments(raw) if raw else {},
             block_index=2 + index,
         )
     pending.clear()

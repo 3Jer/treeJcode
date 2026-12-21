@@ -9,7 +9,12 @@ from typing import Any
 
 import httpx
 
-from treejcode.llm._http import HTTPStreamingClient, _decode_object, stream_error
+from treejcode.llm._http import (
+    HTTPStreamingClient,
+    _decode_object,
+    _decode_tool_arguments,
+    stream_error,
+)
 from treejcode.llm.base import (
     ErrorEvent,
     MessageDoneEvent,
@@ -148,7 +153,7 @@ async def _stream_events(response: httpx.Response) -> AsyncGenerator[StreamEvent
                 tool = pending_tools.pop(index, None)
                 if tool is not None:
                     raw = "".join(tool.parts)
-                    params = _decode_object(raw) if raw.strip() else tool.initial_input
+                    params = _decode_tool_arguments(raw) if raw.strip() else tool.initial_input
                     yield ToolUseEvent(id=tool.id, name=tool.name, input=params, block_index=index)
             case "message_delta":
                 stop_reason = chunk["delta"].get("stop_reason") or stop_reason
