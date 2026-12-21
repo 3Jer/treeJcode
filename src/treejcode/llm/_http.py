@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing, suppress
 from typing import Any
@@ -102,23 +103,31 @@ def _decode_object(data: str) -> dict[str, Any]:
     return chunk
 
 
+def _finite_float(raw: str) -> float:
+    # Non-finite numbers cannot round-trip through JSONL and the next HTTP request.
+    number = float(raw)
+    if not math.isfinite(number):
+        raise ValueError("Non-finite tool argument")
+    return number
+
+
 def _decode_tool_arguments(raw: str) -> dict[str, Any]:
     """Decode tool call JSON arguments without aborting the stream on malformed payloads."""
     if not raw.strip():
         return {}
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(raw, parse_float=_finite_float, parse_constant=_finite_float)
     except json.JSONDecodeError as exc:
         return {
             "_raw": raw,
             "_parse_error": f"Tool arguments must be a valid JSON object ({exc.msg}).",
         }
-    if not isinstance(parsed, dict):
-        return {
-            "_raw": raw,
-            "_parse_error": "Tool arguments must be a valid JSON object.",
-        }
-    return parsed
+    except (ValueError, RecursionError):
+        # Numbers or nesting beyond the decoder's limits.
+        parsed = None
+    if isinstance(parsed, dict):
+        return parsed
+    return {"_raw": raw, "_parse_error": "Tool arguments must be a valid JSON object."}
 
 
 def _error_message(payload: object, fallback: str) -> str:

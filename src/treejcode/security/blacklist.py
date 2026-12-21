@@ -14,8 +14,10 @@ _REMOTE_PIPE = re.compile(
 )
 _DEVICE = re.compile(r"/dev/(?:sd[a-z]\d*|nvme\d+n\d+(?:p\d+)?|hd[a-z]\d*|vd[a-z]\d*)$")
 _NETWORK_DEVICES = ("/dev/tcp/", "/dev/udp/")
+_REDIRECT = re.compile(r"&>>?|>>|>&|>\||<&|<>|[<>]")
 _NETCAT_SHELL = re.compile(
-    r"(?:^|[\s/;&|])(?:nc|ncat|netcat)(?=\s)[^\n;&|]*?\s-[ec]\s+(?:/bin/)?(?:ba|da|z)?sh\b"
+    r"(?:^|[\n;&|])[ \t]*(?:timeout[ \t]+\S+[ \t]+)?(?:[^\s;&|]*/)?(?:nc|ncat|netcat)"
+    r"(?=[ \t])[^\n;&|]*?[ \t]-[ec][ \t]+(?:/bin/)?(?:ba|da|z)?sh"
     r"(?=$|[\s;&|<>])"
 )
 _SHELL = re.compile(r"(?:/bin/)?(?:ba|da|z)?sh(?:\s|$)")
@@ -66,7 +68,7 @@ class _Scan:
     commands: list[str] = field(default_factory=list)
     nested: list[str] = field(default_factory=list)
     syntax: list[str] = field(default_factory=list)
-    redirects: list[str] = field(default_factory=list)
+    redirects: list[tuple[str, str]] = field(default_factory=list)
     substitution: bool = False
     network_device: bool = False
 
@@ -119,12 +121,18 @@ def _scan_shell(command: str, start: int = 0, end: str = "") -> tuple[_Scan, int
             result.syntax.extend(nested.syntax)
             i = closing + 1
             continue
+        elif not quote and char == "<" and command.startswith("<<", i):
+            # Here-documents and here-strings carry data, not a device filename.
+            while i + 1 < len(command) and command[i + 1] == "<":
+                i += 1
+        elif not quote and char in "<>&" and (redirect := _REDIRECT.match(command, i)):
+            # Consume the whole operator so >& and >| do not split a command.
+            i = redirect.end() - 1
+            result.redirects.append((redirect.group(), command[i + 1 :]))
         elif not quote and char in "&;|\n":
             if part := command[segment:i].strip():
                 result.commands.append(part)
             segment = i + 1
-        elif not quote and char == ">":
-            result.redirects.append(command[i + 1 :].lstrip(">"))
         result.syntax.append(char if not quote and char not in ("'", '"') else " ")
         i += 1
     if part := command[segment:i].strip():
@@ -147,18 +155,16 @@ def dangerous_command(command: str) -> str | None:
         return "remote pipe to shell"
     if scan.network_device or _NETCAT_SHELL.search(syntax):
         return "reverse shell"
-    for redirect in scan.redirects:
+    for operator, redirect in scan.redirects:
         try:
             lexer = shlex.shlex(redirect, posix=True, punctuation_chars=";&|<>")
             lexer.whitespace_split = True
             target = lexer.get_token()
-            if target == "&":
-                target = lexer.get_token()
         except ValueError:
             continue
         if target and target.startswith(_NETWORK_DEVICES):
             return "reverse shell"
-        if target and _DEVICE.fullmatch(target):
+        if ">" in operator and target and _DEVICE.fullmatch(target):
             return "block device overwrite"
     # Keep arguments scoped to the command that actually consumes them.
     for part in scan.split().subcommands:
@@ -168,8 +174,11 @@ def dangerous_command(command: str) -> str | None:
 
 
 def _dangerous_subcommand(command: str) -> str | None:
+    lexer = shlex.shlex(command, posix=True, punctuation_chars="<>&|")
+    lexer.whitespace_split = True
+    lexer.commenters = ""
     try:
-        tokens = shlex.split(command)
+        tokens = list(lexer)
     except ValueError:
         return None
     while tokens:

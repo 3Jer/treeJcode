@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncGenerator, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -129,9 +130,11 @@ async def _stream_events(response: httpx.Response) -> AsyncGenerator[StreamEvent
                 elif block["type"] == "text" and block.get("text"):
                     yield TextDeltaEvent(delta=block["text"], block_index=index)
                 elif block["type"] == "tool_use":
-                    pending_tools[index] = _PendingTool(
-                        block["id"], block["name"], block.get("input", {})
-                    )
+                    initial = block.get("input", {})
+                    if not isinstance(initial, dict):
+                        # The frame decoder has already consumed the original JSON text.
+                        initial = _decode_tool_arguments(json.dumps(initial, ensure_ascii=False))
+                    pending_tools[index] = _PendingTool(block["id"], block["name"], initial)
             case "content_block_delta":
                 index = chunk["index"]
                 delta = chunk["delta"]

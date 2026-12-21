@@ -138,7 +138,19 @@ async def test_anthropic_accumulates_fragments_and_preserves_initial_input(tool_
 
 
 @pytest.mark.parametrize(
-    "argument", ['{"path":', "{broken", "[]", "null", '["a", "b"]', '"str"', "123"]
+    "argument",
+    [
+        '{"path":',
+        "{broken",
+        "[]",
+        "null",
+        '["a", "b"]',
+        '"str"',
+        "123",
+        '{"x":NaN}',
+        '{"x":Infinity}',
+        '{"x":1e999}',
+    ],
 )
 async def test_anthropic_recovers_invalid_tool_input(tool_chat, argument):
     _, events = await tool_chat(
@@ -181,3 +193,15 @@ async def test_anthropic_message_stop_rejects_an_unfinished_tool_block(tool_chat
     )
     assert len(events) == 1
     assert isinstance(events[0], ErrorEvent)
+
+
+async def test_anthropic_recovers_non_object_initial_input_without_fragments(tool_chat):
+    _, events = await tool_chat(
+        "anthropic", [_start(0, input=["a"]), _stop(0), {"type": "message_stop"}]
+    )
+    assert isinstance(events[0], ToolUseEvent)
+    assert events[0].input == {
+        "_raw": '["a"]',
+        "_parse_error": "Tool arguments must be a valid JSON object.",
+    }
+    assert isinstance(events[1], MessageDoneEvent)

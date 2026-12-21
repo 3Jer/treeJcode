@@ -134,7 +134,19 @@ async def test_openai_flushes_interleaved_tool_calls_once_in_index_order(tool_ch
 
 
 @pytest.mark.parametrize(
-    "argument", ['{"path":', "{broken", "[]", "null", '["a", "b"]', '"str"', "123"]
+    "argument",
+    [
+        '{"path":',
+        "{broken",
+        "[]",
+        "null",
+        '["a", "b"]',
+        '"str"',
+        "123",
+        '{"x":NaN}',
+        '{"x":Infinity}',
+        '{"x":1e999}',
+    ],
 )
 async def test_openai_recovers_invalid_tool_arguments(tool_chat, argument):
     _, events = await tool_chat(
