@@ -3,6 +3,7 @@
 import re
 import shlex
 from dataclasses import dataclass, field
+from itertools import pairwise
 from pathlib import PurePosixPath
 
 _FORK_BOMB = re.compile(r":\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;?\s*:")
@@ -12,6 +13,42 @@ _REMOTE_PIPE = re.compile(
     re.IGNORECASE,
 )
 _DEVICE = re.compile(r"/dev/(?:sd[a-z]\d*|nvme\d+n\d+(?:p\d+)?|hd[a-z]\d*|vd[a-z]\d*)$")
+_NETWORK_DEVICES = ("/dev/tcp/", "/dev/udp/")
+_NETCAT_SHELL = re.compile(
+    r"(?:^|[\s/;&|])(?:nc|ncat|netcat)(?=\s)[^\n;&|]*?\s-[ec]\s+(?:/bin/)?(?:ba|da|z)?sh\b"
+    r"(?=$|[\s;&|<>])"
+)
+_SHELL = re.compile(r"(?:/bin/)?(?:ba|da|z)?sh(?:\s|$)")
+_CREDENTIAL_COMMANDS = frozenset(
+    [
+        "cat",
+        "head",
+        "tail",
+        "less",
+        "more",
+        "grep",
+        "egrep",
+        "fgrep",
+        "rg",
+        "awk",
+        "sed",
+        "base64",
+        "xxd",
+        "od",
+        "strings",
+        "curl",
+        "wget",
+        "nc",
+        "cp",
+        "mv",
+        "python",
+        "python3",
+    ]
+)
+_CREDENTIAL_PATH = re.compile(
+    r"""(?:^|[\s'"(=@<>:]|file://)"""
+    r"""(?:/etc/g?shadow(?=$|[\s'"),;<>])|(?:/root|~|\$HOME|\$\{HOME\})/\.ssh/id_)"""
+)
 _MKFS = re.compile(r"mkfs(?:\.[a-z0-9_]+)?$", re.IGNORECASE)
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 _UNSAFE_RM_TARGET = frozenset(("/", "/*", "*", "~", "~/", "~/*", "$HOME", "${HOME}", ".."))
@@ -31,6 +68,7 @@ class _Scan:
     syntax: list[str] = field(default_factory=list)
     redirects: list[str] = field(default_factory=list)
     substitution: bool = False
+    network_device: bool = False
 
     def split(self) -> ShellSplitResult:
         return ShellSplitResult(
@@ -50,6 +88,8 @@ def _scan_shell(command: str, start: int = 0, end: str = "") -> tuple[_Scan, int
     i = start
     while i < len(command):
         char = command[i]
+        if char == "/" and quote != "'" and command.startswith(_NETWORK_DEVICES, i):
+            result.network_device = True
         if char == quote:
             quote = ""
         elif char == "\\" and quote != "'":
@@ -64,6 +104,7 @@ def _scan_shell(command: str, start: int = 0, end: str = "") -> tuple[_Scan, int
             offset, terminator = (1, "`") if char == "`" else (2, ")")
             nested, i = _scan_shell(command, i + offset, terminator)
             result.substitution = True
+            result.network_device |= nested.network_device
             result.nested.extend(nested.commands + nested.nested)
             result.redirects.extend(nested.redirects)
             result.syntax.extend((" ", *nested.syntax, " "))
@@ -74,6 +115,7 @@ def _scan_shell(command: str, start: int = 0, end: str = "") -> tuple[_Scan, int
             result.nested.extend(nested.commands + nested.nested)
             result.redirects.extend(nested.redirects)
             result.substitution |= nested.substitution
+            result.network_device |= nested.network_device
             result.syntax.extend(nested.syntax)
             i = closing + 1
             continue
@@ -103,16 +145,23 @@ def dangerous_command(command: str) -> str | None:
         return "fork bomb"
     if _REMOTE_PIPE.search(syntax):
         return "remote pipe to shell"
+    if scan.network_device or _NETCAT_SHELL.search(syntax):
+        return "reverse shell"
     for redirect in scan.redirects:
         try:
             lexer = shlex.shlex(redirect, posix=True, punctuation_chars=";&|<>")
             lexer.whitespace_split = True
             target = lexer.get_token()
+            if target == "&":
+                target = lexer.get_token()
         except ValueError:
             continue
+        if target and target.startswith(_NETWORK_DEVICES):
+            return "reverse shell"
         if target and _DEVICE.fullmatch(target):
             return "block device overwrite"
-    for part in (command, *scan.split().subcommands):
+    # Keep arguments scoped to the command that actually consumes them.
+    for part in scan.split().subcommands:
         if label := _dangerous_subcommand(part):
             return label
     return None
@@ -132,6 +181,18 @@ def _dangerous_subcommand(command: str) -> str | None:
     else:
         return None
 
+    # Quoted command strings and shell arguments are masked in scan.syntax.
+    if name in {"sh", "bash", "dash", "zsh"} and any(
+        option == "-c" and re.search(r"\bbash\s+-i\b.*?/dev/(?:tcp|udp)/", script)
+        for option, script in pairwise(tokens)
+    ):
+        return "reverse shell"
+    if name in {"nc", "ncat", "netcat"} and any(
+        option in {"-e", "-c"} and _SHELL.match(target) for option, target in pairwise(tokens)
+    ):
+        return "reverse shell"
+    if name in _CREDENTIAL_COMMANDS and any(_CREDENTIAL_PATH.search(arg) for arg in tokens):
+        return "sensitive system file access"
     if name == "rm":
         options = (
             [token for token in tokens[: tokens.index("--")] if token.startswith("-")]
