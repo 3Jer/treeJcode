@@ -99,6 +99,27 @@ async def test_schema_validation_rejects_invalid_parameters(sample, tmp_path, pa
     assert result.is_error
     assert result.content.startswith("Invalid parameters for sample:")
     assert detail in result.content
+    assert result.metadata == {"error_kind": "tool_arg_error"}
+
+
+@pytest.mark.parametrize("detail", ["bad JSON", "", None, 42])
+def test_raw_arguments_take_precedence_over_schema(sample, detail):
+    registry = tools.ToolRegistry()
+    registry.register(sample)
+    result = registry.validate_call("sample", {"_raw": "{bad", "_parse_error": detail})
+    assert result is not None and result.is_error
+    message = "bad JSON" if detail == "bad JSON" else "Tool arguments must be a valid JSON object."
+    assert result.content == f"Invalid parameters for sample: {message}"
+    assert result.metadata == {"error_kind": "tool_arg_error"}
+
+
+def test_tool_availability_errors_take_precedence_over_raw_arguments(sample):
+    registry = tools.ToolRegistry()
+    registry.register(sample, enabled=False)
+    for name in ("missing", "sample"):
+        result = registry.validate_call(name, {"_raw": "null"})
+        assert result is not None and result.is_error
+        assert "error_kind" not in result.metadata
 
 
 async def test_middleware_wraps_fifo_and_can_short_circuit(sample, tmp_path):

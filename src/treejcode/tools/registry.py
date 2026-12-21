@@ -76,9 +76,21 @@ class ToolRegistry:
             return ToolResult(content=f"Unknown tool: {name}", is_error=True)
         if not self.is_enabled(name):
             return ToolResult(content=f"Tool '{name}' is currently disabled.", is_error=True)
-        error = _parameter_error(params, tool.input_schema)
+        if isinstance(params, dict) and "_raw" in params:
+            detail = params.get("_parse_error")
+            error = (
+                detail
+                if isinstance(detail, str) and detail
+                else "Tool arguments must be a valid JSON object."
+            )
+        else:
+            error = _parameter_error(params, tool.input_schema)
         if error is not None:
-            return ToolResult(content=f"Invalid parameters for {name}: {error}", is_error=True)
+            return ToolResult(
+                content=f"Invalid parameters for {name}: {error}",
+                is_error=True,
+                metadata={"error_kind": "tool_arg_error"},
+            )
         return None
 
     async def execute(
