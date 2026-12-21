@@ -1,6 +1,6 @@
 # ARCHITECTURE.md — treeJcode 全局架构与跨对话交接文档
 
-> **定位**：本文档是 `treeJcode`（14 模块 Python Coding Agent，`v2.0` → `v15.0`，含 `v15.1` 评测扩展）的**全局唯一架构蓝图与跨对话上下文交接入口**。
+> **定位**：本文档是 `treeJcode`（14 模块 Python Coding Agent，`v2.0` → `v15.0`，含 `v15.1`–`v15.3` 评测扩展）的**全局唯一架构蓝图与跨对话上下文交接入口**。
 > 每开启一个新章节对话时，先读本文档与 [`AGENTS.md`](./AGENTS.md)，即可立即对齐全局分层、架构红线、当前进度与已有代码接口。
 
 ---
@@ -45,10 +45,13 @@
 | | `v14.0` | ✅ | Git Worktree 并行隔离 | 补齐安全层文件系统维度隔离：`WorktreeManager`、Slug 安全校验（`/` → `+`）、无交互 `git worktree` + 快速恢复、创建后设置（本地配置复制/`core.hooksPath`/大目录软链）、无 `chdir` 显式 `cwd` 切换与 `worktree_session.json`（对接 `--resume`）、3 层 Fail-Closed 清理、接通 SubAgent `isolation: "worktree"` 与 `/worktree` | `文档/ch14.md` | [`v14.0-worktree.md`](./docs/specs/v14.0-worktree.md) |
 | | `v15.0` | ✅ | 多 Agent 团队协作 | 进程内常驻队友、按消息唤醒、共享任务 DAG、九个独立工具、可选 Worktree 隔离、`TeamWait`、`/team` 与 TUI 后台通知 | `文档/ch15.md` | [`v15.0-teams.md`](./docs/specs/v15.0-teams.md) |
 | **入口扩展** | `v15.1` | ✅ | 无界面评测 CLI | `treejcode run` 单提示执行，按行导出兼容 PrismEval 的本地 JSONL 轨迹 | 本文 §6.1 | [`v15.1-headless-eval-cli.md`](./docs/specs/v15.1-headless-eval-cli.md) |
+| | `v15.2` | ✅ | 离线基准评测 | 记录基准脚本、原始数据与评测结果 | [评测报告](./docs/benchmarks/resume-metrics-report.md) | — |
+| | `v15.3` | ✅ | 评测信号对齐与安全加固 | 允许模型修正工具参数，区分参数错误和安全拦截，扩展 L1 黑名单 | 本文 §6.1–§6.3 | [`v15.3-eval-signal-alignment.md`](./docs/specs/v15.3-eval-signal-alignment.md) |
 
 > **说明**：
 > - `v2.0`–`v15.0` 已合入本地 `main`（v15 实现提交 `d541767`），离线回归 827 项通过。
-> - `v15.1` 已在本地分支实现并通过 864 项离线测试，其中新增 36 项无界面测试和 1 项依赖边界检查。
+> - `v15.1` 已合入本地 `main` 并通过 864 项离线测试，其中新增 36 项无界面测试和 1 项依赖边界检查。
+> - `v15.3` 已基于 `v15.2`（`5e6b76c`）合入本地 `main`（实现截至 `eddcb19`），969 项离线测试全部通过。
 > - 跨章刻意延后的非阻塞增强项（如 `v6` macOS/Windows OS 沙箱与 `.env` 读取脱敏、`v7` Streamable HTTP / MCP Resources & Prompts / `/mcp` 命令、`v8` L1 microcompact、`v12` 扩展 Hook 事件等）统一在各章 `问题/chX.md` 以 `🟡`/`⏳` 追踪，不阻塞主线版本推进。
 
 ---
@@ -62,15 +65,15 @@ src/treejcode/
 ├── __init__.py         # ✅ v2.0: 包版本号
 ├── _disk.py            # ✅ v9.0+: 安全路径检查、普通文件/链接校验、抗取消 finish_io()
 ├── cli.py              # ✅ v2.0–v15.1: 分派 run、延迟加载 TUI、装配交互会话
-├── headless.py         # ✅ v15.1: 单提示执行、非交互权限与 JSONL 事件导出
+├── headless.py         # ✅ v15.1–v15.3  单提示执行、非交互权限与 JSONL 导出，按需标注参数错误和安全拦截
 ├── config.py           # ✅ v2.0–v15.0: AppConfig 及 12 个子配置模型 (.env + 环境变量)
-├── llm/                # ✅ v2.0–v13.0: LLMClient 协议、httpx 手写 SSE、Anthropic/OpenAI 适配、Prompt Cache、FakeLLMClient
+├── llm/                # ✅ v2.0–v15.3  LLMClient、httpx 手写 SSE、双协议适配与工具参数恢复、Prompt Cache、FakeLLMClient
 ├── session/            # ✅ v2.0–v13.0: ContentBlock/Message/TokenUsage、ConversationManager、JSONL WAL 持久化与崩溃修复
-├── tools/              # ✅ v3.0–v13.0: Tool/BaseTool/ToolContext/CommandWrapper/ToolMiddleware、ToolRegistry(scoped)、6 大内置工具
-├── core/               # ✅ v4.0–v15.0: AgentLoop、17 种 AgentEvent、调度器、取消管理、ForkSkillRunner
+├── tools/              # ✅ v3.0–v15.3  Tool/BaseTool/ToolContext/CommandWrapper/ToolMiddleware、ToolRegistry 作用域与参数校验、6 大内置工具
+├── core/               # ✅ v4.0–v15.3  AgentLoop、17 种 AgentEvent、调度器传递工具结果元数据、取消管理、ForkSkillRunner
 │   ├── prompt/         # ✅ v5.0: 7 段系统提示词、EnvironmentContext、ReminderProvider、PromptPipeline
 │   └── compaction/     # ✅ v8.0: L0 落盘溢出、混合 Token 追踪、9 段式 ContextCompactor、PostCompactAttachmentProvider
-├── security/           # ✅ v6.0–v14.0: L0–L4 PermissionEngine、PermissionMiddleware、RuleStore、Blacklist、Linux bwrap+seccomp OsSandbox
+├── security/           # ✅ v6.0–v15.3  L0–L4 PermissionEngine、PermissionMiddleware 拒绝信息、RuleStore、L1 黑名单、Linux bwrap+seccomp OsSandbox
 ├── mcp/                # ✅ v7.0: MCP JSON-RPC Client、StdioTransport、YAML 加载、MCPToolWrapper、ToolSearch 延迟加载
 ├── memory/             # ✅ v9.0: 4 层指令文件+@include、MemoryStore/MEMORY.md、MemoryExtractor、受限工具牢笼与 autoDream 整合
 ├── commands/           # ✅ v10.0–v15.0: CommandRegistry、解析器、CommandDispatcher、UIController 协议与 15 个内置命令 (builtins/)
@@ -121,7 +124,7 @@ src/treejcode/
 
 ---
 
-## 6. 当前已落地核心接口速查（截至 `v15.1`）
+## 6. 当前已落地核心接口速查（截至 `v15.3`）
 
 > 团队功能的接口和生命周期见第 6.8 节。
 
@@ -131,12 +134,14 @@ src/treejcode/
 - **单次执行**　`headless.run_headless(options: HeadlessRunOptions, app_config: AppConfig, *, client: LLMClient | None = None) -> int` 为异步入口。`--prompt-file` 指定非空 UTF-8 文本，`--output-jsonl` 指定覆盖写入的文件（自动创建父目录），`--cwd` 指定现有工作目录。输入输出路径相对于启动目录解析，工具和 MCP 使用显式工作目录。CLI 在一个 `asyncio.run()` 内完成初始化、事件消费和关闭，收到 SIGINT 或 SIGTERM 时取消任务并等待清理。
 - **评测默认值**　关闭交互审批、会话持久化和自动记忆提取。`--enable-session` 将会话写入主仓库（非 Git 时为工作目录）。`--no-memory` 显式保留默认行为。`--no-mcp` 和 `--no-hooks` 分别禁用 MCP 和 Hook。`--model`、`--max-iterations`（正整数）、`--permission-mode` 优先于配置，未显式传入权限模式且进程环境中没有 `TREEJCODE_PERMISSION_MODE` 时采用 `dontAsk`，仅在 `.env` 中设置不会放开权限。
 - **轨迹契约**　`HeadlessEventRecorder` 为每行附加 UTC 时间戳并立即刷新。按轮写入 `turn_start`、`llm_response` 和每次调用的 `tool_result`。引擎在工具分批启动前提交助手消息，因此记录器在 `TurnCompleteEvent` 时读取该消息的完整调用列表。模型延迟使用单调时钟，工具延迟来自 `duration_ms`，用量包含 `cache_read_tokens` 和 `cache_write_tokens`。压缩结果和子代理状态分别写为 `compact_event` 和 `subagent`。末行 `final` 包含终止原因、轮数、最终文本与累计用量。完成返回 0，运行失败、达到限制或取消返回 1，参数、配置或输入无效及缺少密钥返回 2。
+- **工具结果分类**　`tool_result` 的原有字段保持不变。参数错误增加 `error_kind="tool_arg_error"`。仅在 `blocked_by_security is True` 时写入该布尔字段和非空字符串 `security_layer`。记录器保留这三个协议字段的原值，普通结果不增加字段，也不单独导出 `security_reason` 或整份元数据。
 - **诊断与脱敏**　无界面运行期间抑制当前任务及其子任务的 Hook 和 MCP 原始日志，避免子进程输出泄露凭据。轨迹对配置的 API 密钥和与进程环境匹配的 `名称=值` 文本做替换。轨迹仍包含模型推理和工具内容，应按工作区数据管理。
 - `_disk.py`：`check_directory(cwd, directory)`、`is_private_file(path)`、`check_open_file(fd)`、`async finish_io(operation)`（抗取消保护原子写盘）。
 
 ### 6.2 LLM 与会话层（`llm/`、`session/`）
 - `LLMClient` 协议：`stream_chat(*, system_prompt, messages, tools=None, max_tokens=None, model=None) -> AsyncIterator[StreamEvent]` + `aclose()`；`create_llm_client(config, *, http_client=None)`；测试替身 `FakeLLMClient`（`FakeRequest` 记录全部调用参数）。
 - `StreamEvent`：`ThinkingDeltaEvent` | `ThinkingSignatureEvent` | `TextDeltaEvent` | `ToolUseEvent(id, name, input, block_index)` | `UsageEvent(usage)` | `MessageDoneEvent(stop_reason)` | `ErrorEvent(message, status_code, error_code)`（`error_code: Literal["prompt_too_long"] | None`）。
+- **工具参数恢复**　Anthropic 与 OpenAI 在工具调用结束时用 `_decode_tool_arguments(raw)` 解码。空白参数回退到初始输入或空字典。损坏的 JSON、非对象及无法回传的非有限数值以 `_raw` 和 `_parse_error` 保存，下一轮历史仍可序列化。SSE 控制帧继续由 `_decode_object()` 严格校验。
 - `ContentBlock` & `Message`：`TextBlock` | `ThinkingBlock(thinking, signature, is_partial)` | `ToolUseBlock` | `ToolResultBlock`；`TokenUsage` 含 `input_tokens`、`output_tokens`、`cache_read_input_tokens`、`cache_creation_input_tokens` 及 `context_tokens` 属性。
 - `ConversationManager`：`messages`、`last_usage`、`total_usage`、`has_pending_user_turn`、`begin_user_turn()`、`add_tool_results()`（强校验 1:1 `tool_use_id`）、`commit_assistant_turn()`、`abort_pending_turn()`、`record_usage()`、`replace_messages()`、`restore_messages()`、`clear()`。
 - 会话持久化：`SessionManager(cwd, security_config, session_config)` 读写 `<cwd>/.treejcode/sessions/<YYYYMMDD-HHMMSS-xxxx>.jsonl`（`create_session`/`resume_session`/`list_sessions`/`delete_session`/`cleanup_expired`）；`repair_message_chain()` 负责崩溃链路修复（不改写原 JSONL）。
@@ -144,14 +149,18 @@ src/treejcode/
 ### 6.3 工具与安全层（`tools/`、`security/`）
 - `ToolContext(cwd: Path, command_wrapper=None, search_root=None, single_link_only=False)`、`CommandWrapper(Protocol).prepare(command, cwd) -> PreparedCommand`、`ToolResult(content, is_error=False, metadata={})`、`ToolMiddleware`。
 - `ToolRegistry`：`register()`、`get()`、`enable()`/`disable()`、`list_tools()`、`get_schemas()`、`add_middleware()`、`scoped(allowed)`（共享底层无状态工具与中间件，隔离可见集——供 Skill/SubAgent 复用）、`async execute(name, params, ctx)`。
+- **参数校验**　`ToolRegistry.validate_call(name, params)` 先检查工具是否存在并启用，再拒绝含保留键 `_raw` 的参数或不满足 Schema 的输入。两类参数错误均返回 `is_error=True`、`error_kind="tool_arg_error"` 和原有 `Invalid parameters for` 前缀。未知、禁用工具不带该分类。引擎在执行前返回匹配调用 ID 的结果，模型可在下一轮修正。
 - 内置工具：`setup_default_tools(registry, ..., bash_command_wrapper=sandbox)` 注册 `ReadFile`、`WriteFile`、`EditFile`、`Bash`、`Glob`、`Grep`；按功能动态注册 `ToolSearch`（`v7`）、`LoadSkill`（`v11`）、`Agent` / `TaskOutput`（`v13`）及第 6.8 节的团队工具（`v15`）。
 - `security/`：
   - `PermissionMode = Literal["default", "acceptEdits", "plan", "dontAsk", "bypassPermissions"]`；`SandboxMode = Literal["auto_allow", "enabled", "off"]`。
   - `RuleStore(cwd, config)`（加载全局/项目/本地 `permissions*.json`，`deny > ask > allow`，文件锁原子写入 `add_local_allow()`）。
   - `PermissionEngine` 按 L0（`sensitive_path`）→ L1（`blacklist`）→ L2（`path_sandbox`，含 `allowed_roots` 与 `read_only_roots`）→ L3（`rule`）→ L4（`mode` + `os_sandbox_auto_allow`，`dontAsk` 下 `ask → deny`）裁决；`PermissionMiddleware` 负责串行审批与 TOCTOU 重检。
+  - **L1 黑名单**　`dangerous_command()` 识别网络设备重定向与 netcat 启动 Shell（`reverse shell`），以及指定命令访问系统口令文件和 root 或用户 SSH 私钥路径（`sensitive system file access`）。扫描器区分重定向操作符、命令边界和引号。即使在 `bypassPermissions` 下，L0、L1 仍先行裁决。
+  - **拒绝结果**　`PermissionMiddleware` 在策略拒绝、缺少审批处理器、用户拒绝及审批目标变化时，向 `ToolResult.metadata` 写入 `blocked_by_security=True`、`security_layer`、`security_reason`。审批目标变化使用 `toctou` 层。规则保存失败属于存储错误。
   - `OsSandbox(config)` 实现 `CommandWrapper`，基于 Linux `bwrap` + cBPF `seccomp` 隔离 `Bash`（**每次 `prepare(command, cwd)` 按传入 `cwd` 动态计算绑定挂载**，不可用时安全降级）。
 
 ### 6.4 核心引擎、提示词与压缩（`core/`、`core/prompt/`、`core/compaction/`）
+- **工具事件**　调度器浅拷贝 `ToolResult.metadata` 到 `ToolResultEvent.metadata`，省略时每个事件独立创建空字典。会话中的 `ToolResultBlock` 仍只按调用 ID 保存内容和错误状态。
 - `AgentLoop`：核心编排器，同时实现 `ChildAgentRunner`（`run_spec()`）与 `PersistentAgentRunner`（`create_teammate_session()`）：
   - 执行入口：`run(user_message, *, cancel_event=None, initial_inline_skill=None, use_pending_turn=False) -> AsyncGenerator[AgentEvent, None]`、`run_skill()`、`compact()`、`emit_startup()`、`initialize_session()`、`init_sandbox()`、`init_mcp()`、`init_skills()`、`reload_hooks()`、`aclose()`；
   - 17 种 `AgentEvent`（涵盖流式文本/思考、工具起止、权限审批、用量、压缩起止/失败、记忆更新、会话通知、Hook 告警、SubAgent 状态、TeamEvent、循环结束）；`get_status_snapshot() -> AgentStatusSnapshot`；
