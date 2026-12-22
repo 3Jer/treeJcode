@@ -23,3 +23,5 @@ build/
 # Git Worktree & 本地运行时状态
 .worktrees/
 .treejcode/
+.codex/
+.superpowers/
