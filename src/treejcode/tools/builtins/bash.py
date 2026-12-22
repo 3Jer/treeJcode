@@ -53,6 +53,10 @@ def create_bash(
             "type": "object",
             "properties": {
                 "command": {"type": "string", "description": "Command string passed to the shell."},
+                "description": {
+                    "type": "string",
+                    "description": "Optional short description of what the command does.",
+                },
                 "timeout_ms": {
                     "type": "integer",
                     "default": default_timeout_ms,

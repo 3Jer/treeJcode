@@ -196,3 +196,14 @@ async def test_bash_preserves_large_log(bash):
     code = "print('head'+'x'*31000)"
     result = await bash(f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}")
     assert result.content.startswith("head") and not result.metadata["truncated"]
+
+
+async def test_bash_accepts_optional_description(bash):
+    result = await bash("echo ok", description="Verify echo output")
+    assert not result.is_error and result.content == "ok"
+
+    bad_type = await bash("echo ok", description=123)
+    assert bad_type.is_error and bad_type.metadata.get("error_kind") == "tool_arg_error"
+
+    unknown = await bash("echo ok", unknown_flag=True)
+    assert unknown.is_error and unknown.metadata.get("error_kind") == "tool_arg_error"
