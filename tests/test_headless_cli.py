@@ -789,3 +789,52 @@ async def test_recorder_exports_only_valid_protocol_fields(metadata, expected):
         "latency_ms": 0,
         **expected,
     }
+
+
+async def test_emergency_compaction_exports_only_summary_usage(options):
+    from treejcode.headless import run_headless
+
+    (options.cwd / "target.txt").write_text("ok")
+    client = FakeLLMClient(
+        [
+            [
+                read_call(),
+                UsageEvent(usage=TokenUsage(input_tokens=100, output_tokens=10)),
+                MessageDoneEvent(stop_reason="tool_use"),
+            ],
+            [ErrorEvent(message="overflow", error_code="prompt_too_long")],
+            [
+                TextDeltaEvent(delta="<summary>history</summary>"),
+                UsageEvent(
+                    usage=TokenUsage(
+                        input_tokens=300,
+                        output_tokens=10,
+                        cache_read_input_tokens=20,
+                        cache_creation_input_tokens=5,
+                    )
+                ),
+                MessageDoneEvent(),
+            ],
+            [
+                TextDeltaEvent(delta="done"),
+                UsageEvent(usage=TokenUsage(input_tokens=150, output_tokens=10)),
+                MessageDoneEvent(),
+            ],
+        ]
+    )
+    assert await run_headless(options, AppConfig.from_env(), client=client) == 0
+    rows = records(options.output_jsonl.read_text())
+    (compact,) = [row for row in rows if row["type"] == "compact_event"]
+    assert compact["trigger"] == "emergency"
+    assert rows[-1]["usage"] == {
+        "input_tokens": 550,
+        "output_tokens": 30,
+        "cache_read_tokens": 20,
+        "cache_write_tokens": 5,
+    }
+    assert compact["usage"] == {
+        "input_tokens": 300,
+        "output_tokens": 10,
+        "cache_read_tokens": 20,
+        "cache_write_tokens": 5,
+    }

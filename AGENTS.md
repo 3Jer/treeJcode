@@ -1,71 +1,76 @@
-# AGENTS.md — treeJcode Engineering Constitution
+# AGENTS.md — treeJcode 工程开发规范
 
-This file governs all AI coding agents (including Codex + Superpowers) working in `treeJcode`.
+> 本文档是 `treeJcode` 仓库的顶层开发宪章。修改跨模块逻辑或新增特性前，请结合根目录 `ARCHITECTURE.md` 确认分层边界与已落地接口契约。
 
-## 1. Project Overview
-`treeJcode` is a modular Python Coding Agent built incrementally across 14 milestone versions (`v2.0` → `v15.0`), with a `v15.1` headless evaluation extension.
-See `ARCHITECTURE.md` at the repository root for the full 5-layer roadmap, module boundaries, current milestone status, and implemented interface contracts.
+## 1. 项目概览
 
-## 2. Tech Stack & Commands
-- **Language**: Python >= 3.12 (currently running Python 3.14 in WSL)
-- **Package / Env Manager**: `uv` with `pyproject.toml` and `uv.lock`
-- **HTTP / Streaming**: `httpx` (`httpx.AsyncClient`) — hand-written SSE parsing; do NOT add `anthropic` or `openai` official SDKs
-- **TUI**: `textual` (with `app.run_test()` / `Pilot` for headless UI tests)
-- **Data Models & Config**: `pydantic` v2 (or `dataclasses` for lightweight internal value objects), `python-dotenv` (`.env` loading without mutating `os.environ`), `pyyaml` (YAML config & Markdown frontmatter)
-- **Testing & Linting**: `pytest`, `pytest-asyncio`, `ruff`
+`treeJcode` 是一个五层模块化全异步 Python Coding Agent，同时提供交互式 Textual TUI（`treejcode`）与面向自动化评测的无界面 CLI（`treejcode run`），与离线评测平台 `PrismEval` 形成「开发 → 评测 → 归因 → 回归」闭环。
 
-### Standard Commands (Worktree-Safe)
-Always use `uv run` so commands work identically in both the main repo and git worktrees:
+## 2. 技术栈与标准命令
+
+- **语言与环境**：Python >= 3.12，`uv` 管理依赖与虚拟环境（`pyproject.toml` + `uv.lock`），禁止裸 `pip install`。
+- **HTTP 与流式解析**：`httpx`（`httpx.AsyncClient`）手写 SSE 流解析；**严禁引入** `anthropic` 或 `openai` 官方 SDK。
+- **终端 UI**：`textual`（使用 `app.run_test()` / `Pilot` 进行无头 UI 单测）。
+- **配置与数据模型**：`pydantic` v2（轻量内部值对象可用 `dataclasses`）、`python-dotenv`（不污染 `os.environ`）、`pyyaml`。
+- **测试与质量门禁**：`pytest`、`pytest-asyncio`、`ruff`。
+
+### 标准命令（兼容主仓与 Git Worktree）
+
+始终通过 `uv run`（或 `Makefile`）执行命令：
+
 ```bash
-uv sync                              # sync dependencies
-uv run pytest                        # run full test suite
-uv run pytest tests/path_test.py     # run targeted tests
-uv run ruff check src tests          # lint check
-uv run ruff format --check src tests # format check
-uv run treejcode                     # launch TUI (also --sessions, --resume [ID], --no-session, --no-hooks)
+uv sync                              # 同步依赖
+make check                           # 一键运行 ruff lint + format 检查 + 全量离线单测
+uv run pytest                        # 运行全量离线测试套件
+uv run pytest tests/path_test.py     # 运行指定测试模块
+uv run ruff check src tests          # 代码静态检查
+uv run ruff format --check src tests # 格式校验
+uv run treejcode                     # 启动交互式 TUI（支持 --sessions / --resume [ID] / --no-session / --no-hooks）
+uv run treejcode run --prompt-file task.txt --output-jsonl traces/events.jsonl --cwd ./repo
 ```
 
-For a single headless run, use `uv run treejcode run --prompt-file task.txt --output-jsonl traces/events.jsonl --cwd ./repo`. Keep `headless.py` free of UI and Textual imports. Only load `TreeJCodeApp` in the interactive CLI branch. Headless runs default to non-interactive `dontAsk`, no session persistence and no memory extraction.
+> **无界面入口约束**：`headless.py` 严禁导入 `treejcode.ui` 或 `textual`；仅交互式 CLI 分支延迟加载 `TreeJCodeApp`。`treejcode run` 默认使用非交互 `dontAsk` 权限模式、关闭会话持久化与自动记忆提取。
 
-## 3. Working with Notes, Specs & Superpowers
-- **Design / Spec phase (per chapter)**: The user writes study content in `coding agent/笔记/ch<N>.md` (not a first-draft design). The architecture agent reads `ARCHITECTURE.md`, `AGENTS.md`, `coding agent/文档/ch<N>.md`, and `coding agent/笔记/ch<N>.md`, drafts the first-version design framework (`# 设计框架` / `## 第一版`) along with edge cases/trade-offs for brainstorming, and once approved appends it to the end of `coding agent/笔记/ch<N>.md`, archives pitfalls in `coding agent/问题/ch<N>.md`, and writes `docs/specs/v<N>.0-<slug>.md`.
-- **Implementation phase (Codex + Superpowers)**: Every milestone has an approved design spec in `docs/specs/vX.0-<slug>.md`. Treat it as the finalized design: skip `brainstorming` unless the user explicitly asks to revise the spec, and start from `writing-plans` → TDD implementation → verification.
-- **Strictly honor `Non-Goals`**: Never implement features scheduled for future milestones ahead of schedule (e.g., do not implement `v15.0` Agent Team messaging inside `v14.0` Git Worktree). Clean extension points are good; speculative future implementations are forbidden.
-- **Never read or copy code from unrelated chapters**; stay focused on the active spec and existing codebase.
+## 3. 分级开发与 Spec 驱动流程
 
-## 4. Architectural Invariants (Non-Negotiable)
-1. **Async-first everywhere**:
-   - All I/O (HTTP streaming, TUI, subprocesses such as `Bash`/hooks/git, MCP, subagents, teams) must use `asyncio`.
-   - Offload blocking disk/YAML operations via `asyncio.to_thread` (or `treejcode._disk.finish_io` for cancellation-safe persistence). Never use blocking network I/O (`requests`, sync `httpx.Client`) or blocking subprocess calls on the event loop.
-2. **Strict Engine / UI separation & layer boundaries** (enforced via AST tests in `tests/core/test_boundaries.py`):
-   - None of the non-UI packages — `treejcode.llm`, `treejcode.session`, `treejcode.tools`, `treejcode.core`, `treejcode.security`, `treejcode.mcp`, `treejcode.memory`, `treejcode.commands`, `treejcode.skills`, `treejcode.hooks`, `treejcode.multiagent`, `treejcode.worktree` (or any future core package) — may import `treejcode.ui` or `textual`.
-   - Conversely, `treejcode.ui` MUST NEVER import `treejcode.llm` (or `LLMClient`/`StreamEvent`/`StreamTurnAccumulator`); UI consumes `AgentLoop` (`AsyncIterator[AgentEvent]`) and `commands` (`UIController` protocol) exclusively.
-   - Respect directional internal boundaries: `tools` ↛ `security`/`core`; `security` ↛ `llm`/`core`; `session` ↛ `core`/`memory`; `commands`/`skills`/`hooks`/`multiagent` ↛ `llm`; `multiagent` ↛ `core.agent_loop` (use dependency-inversion protocols such as `ChildAgentRunner` and `PersistentAgentRunner`, including in `multiagent/team`). `worktree` ↛ `core`/`multiagent`/`commands`/`hooks`/`skills`/`mcp`/`memory`/`llm`. Add any new package to `tests/core/test_boundaries.py`.
-3. **No mutable global runtime state & never call `os.chdir()`**:
-   - Never rely on process-wide globals, `os.chdir()`, or implicit `os.getcwd()` / `Path.cwd()` inside engine, tool, security, or worktree logic (only `cli.py` reads `Path.cwd()` once at process startup).
-   - Pass explicit configuration/context objects (`cwd`, `ToolContext`, `config`, `client`, `session`) so `v13.0` SubAgents, `v14.0` Git Worktrees, and `v15.0` Agent Teams run safely in parallel.
-4. **Protocol translation stays inside `treejcode.llm`**:
-   - Upper layers only interact with treeJcode's unified `Message`, `ContentBlock`, `StreamEvent`, and `TokenUsage` models. Provider-specific wire payloads, prompt-caching formats (`cache_control` vs `cached_tokens`), and error classification (`prompt_too_long`) must never leak outside `llm/`.
-5. **Offline, deterministic TDD**:
-   - All unit and integration tests MUST run offline with zero real API calls, using `httpx.MockTransport` for HTTP/SSE tests, `FakeLLMClient` for engine/session/UI tests, `tmp_path` for isolated filesystem/git/session/memory tests (never touching real `~/.treejcode`), and Textual `Pilot` (`app.run_test()`) for TUI tests.
+- **S 级（Bug 修复 / 局部小改，≤ 2 文件且不改外部契约）**：免写 Spec，直接编写离线复现单测 → 最小改动修复 → 运行 `make check`。
+- **M/L 级（模块新特性 / 重构 / 跨仓评测协议变更）**：
+  1. 在 `docs/specs/<version-or-feat>-<slug>.md` 维护**唯一一份设计契约**（目标、明确 `Non-Goals`、文件与接口契约、边界条件、自动化验收命令），不再生成第二套实施计划文档。
+  2. 严格遵守 `Non-Goals`，不提前实现未规划能力；若实现中发现历史测试或架构边界与 Spec 冲突，暂停并汇报取舍方案，不私自放宽红线。
+  3. 涉及 `headless.py` JSONL 事件字段变更时，必须保持普通 `tool_result` 默认键集合向后兼容，并同步核对下游 `PrismEval` 轨迹解析契约。
 
-## 5. Code & Configuration Conventions
-- Source layout: `src/treejcode/<layer>/...`; tests mirror package paths under `tests/<layer>/...`.
-- Type-annotate all public functions, classes, and methods (`from __future__ import annotations` where helpful).
-- Handle cancellation (`asyncio.CancelledError`) cleanly: close HTTP streams, terminate child process groups, cancel background tasks, release resources, and never leave conversation or WAL state corrupted.
-- Keep modules small, focused, and cohesive; prefer clear protocols (`typing.Protocol`) over deep inheritance hierarchies.
-- **Canonical project naming** (always map tutorial `MewCode` / `.mewcode/` / `MEWCODE.md` references to `treeJcode` conventions):
-  - Config directories: project-local `.treejcode/` and global `~/.treejcode/` (overridable via `TREEJCODE_GLOBAL_CONFIG_DIR`).
-  - Config formats: permissions in JSON (`permissions.json`, `permissions.local.json`); MCP & Hooks in YAML (`config.yaml`, `config.local.yaml`); Markdown + YAML frontmatter for memory entries, skills, and subagent definitions.
-  - Project instruction stack (load order): `~/.treejcode/TREEJCODE.md` → `AGENTS.md` → `TREEJCODE.md` → `TREEJCODE.local.md`.
-  - Worktrees live under the primary repository's `.treejcode/worktrees/`. Keep session and memory storage at the primary root. Reserve workspace switching for the human-controlled `/worktree` command.
-  - Teams are session-local. Keep audit files under the primary root in `.treejcode/teams/<name>/`. Only the Lead manages membership. Bind the four collaboration tools to each caller and exclude all team tools from ordinary subagents and forks.
-  - Built-in tool names: PascalCase (`ReadFile`, `WriteFile`, `EditFile`, `Bash`, `Glob`, `Grep`, `ToolSearch`, `LoadSkill`, `Agent`, `TaskOutput`, `TeamCreate`, `TeamDelete`, `TeamSpawn`, `TeamStop`, `TeamWait`, `TaskCreate`, `TaskUpdate`, `TaskList`, `SendMessage`); MCP tools use `mcp__<server>__<tool>`.
+## 4. 硬性架构红线（不可违背）
 
-## 6. Definition of Done (Per Milestone)
-Before claiming a milestone complete:
-1. All acceptance criteria in `docs/specs/vX.0-<slug>.md` are met.
-2. `uv run pytest` passes with 0 failures and 0 skipped tests introduced.
-3. `uv run ruff check src tests` and `uv run ruff format --check src tests` pass cleanly.
-4. No secrets (`.env`, API keys) are committed.
-5. Update `ARCHITECTURE.md` milestone status, directory blueprint, and implemented interface contracts (and `AGENTS.md` if dependencies, boundaries, or conventions changed).
+1. **全链路 `asyncio`**：
+   - HTTP 流、TUI、子进程（`Bash`/Hook/Git）、MCP、SubAgent、Team 全部使用 `asyncio`。
+   - 阻塞型磁盘/YAML I/O 统一通过 `asyncio.to_thread`（或 `treejcode._disk.finish_io` 抗取消写盘）卸载；严禁在事件循环调用同步网络库或阻塞式子进程。
+2. **Engine / UI 严格解耦与单向分层**（由 `tests/core/test_boundaries.py` AST 单测强制守护）：
+   - 所有非 UI 包（`llm`, `session`, `tools`, `core`, `security`, `mcp`, `memory`, `commands`, `skills`, `hooks`, `multiagent`, `worktree`）及 `headless.py` **严禁导入** `treejcode.ui` 或 `textual`。
+   - `treejcode.ui` **严禁导入** `treejcode.llm`（仅消费 `AgentLoop` 的 `AsyncIterator[AgentEvent]` 与 `commands` 的 `UIController` 协议）。
+   - 内部单向依赖：`tools` ↛ `security`/`core`；`security` ↛ `llm`/`core`；`session` ↛ `core`/`memory`；`commands`/`skills`/`hooks`/`multiagent` ↛ `llm`；`multiagent` ↛ `core.agent_loop`（经 `ChildAgentRunner` / `PersistentAgentRunner` 协议解耦）；`worktree` 仅依赖标准库、`config` 与 `_disk`。新增顶层子包必须同步纳入 `tests/core/test_boundaries.py`。
+   - 跨仓隔离：`treeJcode` 严禁导入 `prismeval` 或 `harbor`。
+3. **零全局可变运行时状态 & 严禁 `os.chdir()`**：
+   - 引擎、工具、安全与 Worktree 逻辑严禁使用模块级可变单例、`os.chdir()` 或隐式 `os.getcwd()` / `Path.cwd()`（仅 `cli.py` 启动时读取一次 `Path.cwd()`）。
+   - 全链路显式传递 `cwd`、`ToolContext`、`config`、`client`、`session`，确保 SubAgent、Git Worktree 与 Agent Team 并发安全。
+4. **模型协议翻译锁死在 `treejcode.llm` 内**：
+   - 上层仅使用统一的 `Message`、`ContentBlock`、`StreamEvent`、`TokenUsage` 与中性工具 Schema；Anthropic/OpenAI 线缆格式、Prompt Cache 字段差异与 `prompt_too_long` 错误归一化不得外泄。
+5. **100% 离线确定性 TDD**：
+   - 全部单测与集成测试必须零外网、零真实 API 调用运行：使用 `httpx.MockTransport`、`FakeLLMClient`、pytest `tmp_path`（绝不读写宿主机真实 `~/.treejcode`）以及 Textual `Pilot`。
+
+## 5. 代码与配置约定
+
+- **目录映射**：源码位于 `src/treejcode/<layer>/...`，测试镜像对位于 `tests/<layer>/...`。
+- **取消安全**：妥善处理 `asyncio.CancelledError`（关闭流、终止子进程组、取消后台任务、保护会话与 WAL 状态完整）。
+- **配置与存储约定**：
+  - 配置根目录：项目级 `.treejcode/` 与全局 `~/.treejcode/`（可由 `TREEJCODE_GLOBAL_CONFIG_DIR` 覆盖）。
+  - 格式：权限使用 JSON（`permissions[.local].json`）；MCP 与 Hook 使用 YAML（`config[.local].yaml`）；记忆、Skill 与 SubAgent 定义使用 Markdown + YAML frontmatter。
+  - 指令加载顺序：`~/.treejcode/TREEJCODE.md` → `AGENTS.md` → `TREEJCODE.md` → `TREEJCODE.local.md`（支持 `@include`）。
+  - Worktree 位于主仓库 `.treejcode/worktrees/`，Team 审计文件位于主仓库 `.treejcode/teams/<name>/`，会话与记忆始终锚定主仓库根目录。
+  - 内置工具统一 PascalCase（`ReadFile`, `WriteFile`, `EditFile`, `Bash`, `Glob`, `Grep`, `ToolSearch`, `LoadSkill`, `Agent`, `TaskOutput`, `TeamCreate`, `TeamDelete`, `TeamSpawn`, `TeamStop`, `TeamWait`, `TaskCreate`, `TaskUpdate`, `TaskList`, `SendMessage`）；MCP 工具命名为 `mcp__<server>__<tool>`。
+
+## 6. 交付完成标准（Definition of Done）
+
+1. 满足任务或对应 `docs/specs/*.md` 中的全部验收标准。
+2. `uv run pytest` 全量通过（0 失败，不引入无故 skip）。
+3. `uv run ruff check src tests` 与 `uv run ruff format --check src tests` 全绿。
+4. 未提交 `.env`、密钥或临时调试产物；若公共接口、目录或契约变更，已同步更新 `ARCHITECTURE.md`。

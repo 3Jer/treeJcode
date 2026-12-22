@@ -157,7 +157,8 @@ class HeadlessEventRecorder:
                 await self._emit(
                     "compact_event",
                     status="ok" if isinstance(event, CompactionCompleteEvent) else "error",
-                    **event.model_dump(exclude={"type", "iteration", "reinjected_files"}),
+                    **event.model_dump(exclude={"type", "iteration", "reinjected_files", "usage"}),
+                    **({"usage": _usage(event.usage)} if event.usage is not None else {}),
                 )
             case SubAgentEvent():
                 await self._emit("subagent", **event.model_dump(exclude={"type"}))

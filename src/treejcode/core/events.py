@@ -97,6 +97,7 @@ class CompactionStartEvent(BaseModel):
 
 
 class CompactionCompleteEvent(BaseModel):
+    usage: TokenUsage | None = None
     type: Literal["compaction_complete"] = "compaction_complete"
     trigger: CompactionTrigger
     strategy: CompactionStrategy
@@ -109,6 +110,7 @@ class CompactionCompleteEvent(BaseModel):
 
 
 class CompactionFailedEvent(BaseModel):
+    usage: TokenUsage | None = None
     type: Literal["compaction_failed"] = "compaction_failed"
     trigger: CompactionTrigger
     reason: str

@@ -51,6 +51,7 @@ class CompactionResult:
     strategy: CompactionStrategy | None = None
     reinjected_files: tuple[str, ...] = ()
     reason: str = ""
+    usage: TokenUsage | None = None
 
 
 def partition_atomic_groups(messages: Sequence[Message]) -> list[Group]:
@@ -228,6 +229,7 @@ class ContextCompactor:
                     count,
                     count,
                     reason=str(exc) or type(exc).__name__,
+                    usage=sum(usages, TokenUsage()),
                 )
             strategy = "deterministic_trim"
             summary = self._fallback(messages, len(older))
@@ -302,6 +304,7 @@ class ContextCompactor:
             len(history),
             strategy,
             tuple(a.label for a in attachments if a.source == "recent_files"),
+            usage=sum(usages, TokenUsage()),
         )
 
     @staticmethod

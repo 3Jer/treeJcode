@@ -1742,6 +1742,7 @@ class AgentLoop:
     ) -> CompactionCompleteEvent | CompactionFailedEvent:
         if result.strategy is None:
             return CompactionFailedEvent(
+                usage=result.usage,
                 trigger=result.trigger,
                 reason=result.reason or "No older history to compact.",
                 consecutive_failures=self._compactor.consecutive_failures,
@@ -1749,6 +1750,7 @@ class AgentLoop:
                 iteration=iteration,
             )
         return CompactionCompleteEvent(
+            usage=result.usage,
             trigger=result.trigger,
             strategy=result.strategy,
             tokens_before=result.tokens_before,
