@@ -75,7 +75,7 @@ async def test_anthropic_stream_and_signed_history_round_trip(base_url):
         assert request.headers["content-type"] == "application/json"
         assert json.loads(request.content) == {
             "model": "claude-sonnet-4-6",
-            "max_tokens": 4096,
+            "max_tokens": 16384,
             "stream": True,
             "system": [
                 {
@@ -164,7 +164,7 @@ async def test_openai_stream_and_text_only_history(base_url, done):
         assert request.headers["content-type"] == "application/json"
         assert json.loads(request.content) == {
             "model": "gpt-4o",
-            "max_tokens": 4096,
+            "max_tokens": 16384,
             "stream": True,
             "stream_options": {"include_usage": True},
             "messages": [

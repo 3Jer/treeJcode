@@ -61,7 +61,7 @@ class LLMConfig(BaseModel):
     api_key: str = Field(default="", repr=False)
     context_window_tokens: int = Field(default=200_000, ge=1000)
     prompt_caching: bool = True
-    max_tokens: int = 4096
+    max_tokens: int = 16384
     thinking_enabled: bool = False
     thinking_budget: int = 2048
     system_prompt: str | None = None

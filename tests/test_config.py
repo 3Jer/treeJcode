@@ -25,7 +25,7 @@ def test_provider_defaults_and_key_fallback(monkeypatch, provider, key_name, mod
 
     assert (config.provider, config.model, config.base_url) == (provider, model, url)
     assert config.api_key == "provider-test-key"
-    assert config.max_tokens == 4096
+    assert config.max_tokens == 16384
     assert config.thinking_enabled is False
     assert config.thinking_budget == 2048
     assert config.system_prompt is None
@@ -89,7 +89,7 @@ def test_dotenv_loads_settings_without_overriding_process_environment(monkeypatc
     assert AppConfig.from_env().llm.model == "next-model"
 
 
-@pytest.mark.parametrize("budget", [4096, 4097])
+@pytest.mark.parametrize("budget", [16384, 16385])
 def test_anthropic_thinking_requires_budget_below_max_tokens(budget):
     from treejcode.config import LLMConfig
 
