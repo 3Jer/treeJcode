@@ -112,14 +112,14 @@ def resolve_includes(
 
 def _load(cwd: Path, security_config: SecurityConfig, config: MemoryConfig) -> LoadedInstructions:
     global_dir = config_roots(cwd, security_config)[1]
-    text = ""
+    sections = []
     warnings = []
     limit = config.max_instructions_chars
     for tier, root, name in (
-        ("global", global_dir, "TREEJCODE.md"),
+        ("global", global_dir, "AGENTS.md"),
         ("project", cwd, "AGENTS.md"),
-        ("project", cwd, "TREEJCODE.md"),
-        ("local", cwd, "TREEJCODE.local.md"),
+        ("project", cwd, f"{security_config.project_config_dir_name}/AGENTS.md"),
+        ("local", cwd, "AGENTS.local.md"),
     ):
         try:
             path = resolve_sandbox_path(name, root)
@@ -133,7 +133,7 @@ def _load(cwd: Path, security_config: SecurityConfig, config: MemoryConfig) -> L
                 root_dir=root,
                 max_depth=config.max_include_depth,
                 visited={path},
-                limit=limit - len(text),
+                limit=limit,
             )
         except FileNotFoundError:
             continue
@@ -141,13 +141,22 @@ def _load(cwd: Path, security_config: SecurityConfig, config: MemoryConfig) -> L
             warnings.append(f"Skipped unreadable instruction file {name}")
             continue
         warnings.extend(notes)
-        if text:
-            text += "\n\n"
-        text += f"<!-- Instruction source: {tier} ({name}) -->\n{expanded}"
-        if len(text) > limit:
-            return LoadedInstructions(
-                text[: limit - len(_TRUNCATED)] + _TRUNCATED, tuple(warnings), True
-            )
+        sections.append(f"<!-- Instruction source: {tier} ({name}) -->\n{expanded}")
+
+    text = "\n\n".join(sections)
+    if len(text) > limit:
+        # Keep the highest-priority sections intact before fitting a lower-tier prefix.
+        remaining = limit - len(_TRUNCATED)
+        kept = []
+        for section in reversed(sections):
+            if len(section) > remaining:
+                if remaining > section.index("\n") + 1:
+                    kept.append(section[:remaining])
+                break
+            kept.append(section)
+            remaining -= len(section) + 2
+        text = "\n\n".join(reversed(kept)) + _TRUNCATED
+        return LoadedInstructions(text, tuple(warnings), True)
     return LoadedInstructions(text, tuple(warnings))
 
 

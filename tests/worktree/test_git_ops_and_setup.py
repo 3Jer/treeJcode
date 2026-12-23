@@ -92,7 +92,7 @@ async def test_setup(git_repo):
         ".treejcode/permissions.local.json",
         ".treejcode/config.local.yaml",
         ".treejcode/config.local.yml",
-        "TREEJCODE.local.md",
+        "AGENTS.local.md",
     ]
     for f in files:
         (root / f).write_text("local")
@@ -140,7 +140,7 @@ async def test_copy_caps_and_escaping_links(git_repo):
     for name in ("huge", "valid", "third"):
         (root / name).write_bytes(b"x" * (1025 if name == "huge" else 1024))
     (root / ".gitignore").write_text("huge\nvalid\nthird\n")
-    (root / "TREEJCODE.local.md").symlink_to(root.parent / "secret")
+    (root / "AGENTS.local.md").symlink_to(root.parent / "secret")
     (root.parent / "secret").write_text("private")
     (root / "vendor").symlink_to(root.parent)
     cfg = WorktreeConfig(
@@ -148,5 +148,5 @@ async def test_copy_caps_and_escaping_links(git_repo):
     )
     wt = await WorktreeManager(root, SecurityConfig(), cfg).create_worktree("caps")
     assert (wt.path / "third").stat().st_size == 1024
-    for name in ("huge", "valid", "TREEJCODE.local.md", "vendor"):
+    for name in ("huge", "valid", "AGENTS.local.md", "vendor"):
         assert not (wt.path / name).exists()

@@ -108,6 +108,7 @@ src/treejcode/
 ### 4.5 扩展生态与多 Agent 协同（`mcp/`、`memory/`、`commands/`、`skills/`、`hooks/`、`multiagent/`、`worktree/`）
 
 - **MCP / Memory / Commands / Skills / Hooks**：
+  - 项目指令按 `~/.treejcode/AGENTS.md` → `AGENTS.md` → `.treejcode/AGENTS.md` → `AGENTS.local.md` 加载，冲突时后者优先，超出字符预算时优先保留高优先级内容。根目录 `AGENTS.md` 供团队提交共享，后两层应加入 Git 忽略规则。
   - `MCPManager` 管理 `StdioTransport` 服务并在工具 Schema 超上下文窗口 10% 时自动切换 `ToolSearch` 延迟暴露；
   - `SkillManager` 支持 `project > user > builtin` 三级发现、`inline` 与 `fork` 两种执行模式，并自动同步为 Slash 命令；
   - `HookEngine` 支持 11 个生命周期事件与 4 类执行器，子代理通过 `fork_for_subagent()` 隔离单次触发状态。

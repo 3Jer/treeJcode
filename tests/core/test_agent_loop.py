@@ -1183,7 +1183,7 @@ async def test_resume(tmp_path, monkeypatch):
         await active.append_message(Message.assistant_text("answer"))
     now += 32 * 86_400_000
     active, recovered = await manager.resume_session()
-    path = tmp_path / "TREEJCODE.md"
+    path = tmp_path / "AGENTS.md"
     path.write_text("initial snapshot")
 
     async def summary():

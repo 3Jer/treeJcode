@@ -23,11 +23,11 @@ async def test_manager(git_repo, monkeypatch):
     wt = await m.create_worktree("team/alice")
     assert wt.path == root / ".treejcode/worktrees/team+alice"
     assert wt.symlinked_targets == (root / "vendor",)
-    (root / "TREEJCODE.local.md").touch()
+    (root / "AGENTS.local.md").touch()
     with monkeypatch.context() as patch:
         patch.setattr(asyncio, "create_subprocess_exec", None)
         assert await m.create_worktree(wt.name) == wt
-        assert not (wt.path / "TREEJCODE.local.md").exists()
+        assert not (wt.path / "AGENTS.local.md").exists()
     other = await manager(wt.path).create_worktree("other")
     assert other.path.parent == wt.path.parent
     assert [w.name for w in await manager(root).list_worktrees()] == ["other", "team/alice"]

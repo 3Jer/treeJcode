@@ -61,7 +61,7 @@ def _local_setup(anchor: RepoAnchor, path: Path, project: str, config: WorktreeC
     check_directory(root, path)
     for rel in ("permissions.local.json", "config.local.yaml", "config.local.yml"):
         _copy(root, path, Path(project) / rel, config.max_copy_file_bytes)
-    _copy(root, path, Path("TREEJCODE.local.md"), config.max_copy_file_bytes)
+    _copy(root, path, Path("AGENTS.local.md"), config.max_copy_file_bytes)
     exclude = anchor.git_common_dir / "info" / "exclude"
     check_directory(root, exclude.parent)
     exclude.parent.mkdir(exist_ok=True)

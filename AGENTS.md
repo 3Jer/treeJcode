@@ -64,7 +64,7 @@ uv run treejcode run --prompt-file task.txt --output-jsonl traces/events.jsonl -
 - **配置与存储约定**：
   - 配置根目录：项目级 `.treejcode/` 与全局 `~/.treejcode/`（可由 `TREEJCODE_GLOBAL_CONFIG_DIR` 覆盖）。
   - 格式：权限使用 JSON（`permissions[.local].json`）；MCP 与 Hook 使用 YAML（`config[.local].yaml`）；记忆、Skill 与 SubAgent 定义使用 Markdown + YAML frontmatter。
-  - 指令加载顺序：`~/.treejcode/TREEJCODE.md` → `AGENTS.md` → `TREEJCODE.md` → `TREEJCODE.local.md`（支持 `@include`）。
+  - 指令加载顺序（优先级从低到高）：`~/.treejcode/AGENTS.md` → `AGENTS.md` → `.treejcode/AGENTS.md` → `AGENTS.local.md`（支持 `@include`）。
   - Worktree 位于主仓库 `.treejcode/worktrees/`，Team 审计文件位于主仓库 `.treejcode/teams/<name>/`，会话与记忆始终锚定主仓库根目录。
   - 内置工具统一 PascalCase（`ReadFile`, `WriteFile`, `EditFile`, `Bash`, `Glob`, `Grep`, `ToolSearch`, `LoadSkill`, `Agent`, `TaskOutput`, `TeamCreate`, `TeamDelete`, `TeamSpawn`, `TeamStop`, `TeamWait`, `TaskCreate`, `TaskUpdate`, `TaskList`, `SendMessage`）；MCP 工具命名为 `mcp__<server>__<tool>`。
 

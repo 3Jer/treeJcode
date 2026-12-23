@@ -23,5 +23,6 @@ build/
 # Git Worktree & 本地运行时状态
 .worktrees/
 .treejcode/
+/AGENTS.local.md
 .codex/
 .superpowers/

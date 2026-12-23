@@ -34,6 +34,7 @@ def test_default_prompt_renders_seven_sections_and_instructions():
         "Default guidelines",
     )
     role = DEFAULT_SECTIONS[0].body
+    assert "Later instruction sources override earlier ones" in role
     positions = [role.index(item) for item in hierarchy]
     assert positions == sorted(positions)
     for guidance in (
