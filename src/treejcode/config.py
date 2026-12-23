@@ -61,9 +61,9 @@ class LLMConfig(BaseModel):
     api_key: str = Field(default="", repr=False)
     context_window_tokens: int = Field(default=200_000, ge=1000)
     prompt_caching: bool = True
-    max_tokens: int = 16384
+    max_tokens: int = 32768
     thinking_enabled: bool = False
-    thinking_budget: int = 2048
+    thinking_budget: int = 16384
     system_prompt: str | None = None
     connect_timeout_seconds: float = 10.0
     read_timeout_seconds: float = 120.0
@@ -97,7 +97,7 @@ type AgentMode = PermissionMode
 class AgentConfig(BaseModel):
     model_config = ConfigDict(hide_input_in_errors=True)
 
-    max_iterations: int = Field(default=50, ge=1)
+    max_iterations: int = Field(default=150, ge=1)
     max_tool_concurrency: int = Field(default=8, ge=1)
     mode: AgentMode = "default"
     plan_file: str = "plan.md"

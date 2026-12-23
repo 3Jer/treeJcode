@@ -357,7 +357,7 @@ async def test_react_tool_views_stream_results_and_preview_without_truncating_hi
         assert '⚙ ReadFile(path="main.py")' in str(first.content)
         assert '✗ ReadFile(path="failed.txt")' in str(second.content)
         assert "File not found" in str(second.content)
-        assert "Running tools (Turn 1/50)..." in _status(pilot)
+        assert "Running tools (Turn 1/150)..." in _status(pilot)
         release.set()
         await pilot.pause()
         assert '✓ ReadFile(path="main.py")' in str(first.content)

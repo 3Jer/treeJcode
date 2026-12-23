@@ -121,7 +121,7 @@ def test_agent_defaults_preserve_existing_app_construction():
     from treejcode.config import AgentConfig, AppConfig, LLMConfig
 
     assert AppConfig(llm=LLMConfig()).agent == AgentConfig(
-        max_iterations=50,
+        max_iterations=150,
         max_tool_concurrency=8,
         mode="default",
         plan_file="plan.md",
